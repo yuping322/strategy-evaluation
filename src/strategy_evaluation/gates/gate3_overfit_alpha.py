@@ -1,0 +1,249 @@
+"""Gate 3: 5F NW Pure Alpha, CSCV PBO, Skew/Kurt+NW DSR, Block-Permutation Placebo & Crisis Slices."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import combinations
+
+import numpy as np
+import pandas as pd
+from scipy.stats import kurtosis, norm, skew
+
+from strategy_evaluation.execution.replay import ReplayResult
+
+CRISIS_WINDOWS: dict[str, tuple[str, str]] = {
+    "2018_bear": ("2018-01-01", "2018-12-31"),
+    "2022_bear": ("2022-01-01", "2022-12-31"),
+    "2024Q1_microcap": ("2024-01-01", "2024-03-31"),
+}
+
+
+@dataclass(frozen=True)
+class Gate3Result:
+    passed: bool
+    reasons: tuple[str, ...]
+    soft_warnings: tuple[str, ...]
+    nw_alpha_ann: float
+    nw_tstat: float
+    pbo_cscv: float
+    dsr: float
+    placebo_pvalue: float
+    n_trials_used: int
+    ex_best_year_cum_excess: float
+    decay_status: str
+    crisis_mdds: dict[str, float]
+
+
+def _newey_west_alpha(
+    excess_ret: pd.Series, factors_5f: pd.DataFrame | None, max_lag: int = 5
+) -> tuple[float, float]:
+    y = excess_ret.dropna()
+    if len(y) < 30:
+        return 0.0, 0.0
+    if factors_5f is not None and not factors_5f.empty:
+        aligned = pd.concat([y.rename("y"), factors_5f], axis=1, join="inner").dropna()
+        if len(aligned) >= 30:
+            yv = aligned["y"].to_numpy(dtype=float)
+            xv = aligned.drop(columns=["y"]).to_numpy(dtype=float)
+            xmat = np.column_stack([np.ones(len(yv)), xv])
+        else:
+            yv = y.to_numpy(dtype=float)
+            xmat = np.ones((len(yv), 1))
+    else:
+        yv = y.to_numpy(dtype=float)
+        xmat = np.ones((len(yv), 1))
+
+    beta, *_ = np.linalg.lstsq(xmat, yv, rcond=None)
+    resid = yv - xmat @ beta
+    n = len(yv)
+    xtx_inv = np.linalg.pinv(xmat.T @ xmat)
+    s = (xmat * resid[:, None]).T @ (xmat * resid[:, None])
+    lags = min(max_lag, max(1, n // 10))
+    for lag in range(1, lags + 1):
+        w = 1.0 - lag / (lags + 1.0)
+        g = (xmat[lag:] * resid[lag:, None]).T @ (xmat[:-lag] * resid[:-lag, None])
+        s = s + w * (g + g.T)
+    cov = xtx_inv @ s @ xtx_inv
+    se_alpha = float(np.sqrt(max(cov[0, 0], 1e-18)))
+    tstat = float(beta[0] / se_alpha) if se_alpha > 0 else 0.0
+    return float(beta[0] * 252.0), tstat
+
+
+def _cscv_pbo_proxy(excess_ret: pd.Series, n_blocks: int = 8) -> float:
+    """Combinatorially Symmetric Cross-Validation (C(S, S/2) = 70 splits) OOS failure probability."""
+    r = excess_ret.dropna().to_numpy(dtype=float)
+    if len(r) < n_blocks * 5:
+        return 0.0
+    blocks = [b for b in np.array_split(r, n_blocks) if len(b) > 2]
+    s = len(blocks)
+    if s < 4 or s % 2 != 0:
+        return 0.0
+    half = s // 2
+    oos_failures = 0
+    total_splits = 0
+    all_idx = set(range(s))
+    for train_idx in combinations(range(s), half):
+        test_idx = sorted(all_idx - set(train_idx))
+        oos = np.concatenate([blocks[i] for i in test_idx])
+        oos_sr = float(oos.mean() / (oos.std(ddof=1) + 1e-12))
+        if oos_sr <= 0.0:
+            oos_failures += 1
+        total_splits += 1
+    return float(oos_failures / total_splits) if total_splits > 0 else 0.0
+
+
+def _effective_sample_size_nw(r: np.ndarray, max_lag: int = 5) -> float:
+    """Newey-West autocorrelation-adjusted effective sample size."""
+    n = len(r)
+    if n < 10:
+        return float(n)
+    rc = r - r.mean()
+    var = float(np.dot(rc, rc))
+    if var <= 1e-18:
+        return float(n)
+    acf_sum = 0.0
+    lags = min(max_lag, n // 5)
+    for lag in range(1, lags + 1):
+        w = 1.0 - lag / (lags + 1.0)
+        rho = float(np.dot(rc[lag:], rc[:-lag]) / var)
+        acf_sum += w * rho
+    denom = max(0.25, 1.0 + 2.0 * acf_sum)
+    return float(max(5.0, n / denom))
+
+
+def _deflated_sharpe_blp(rets: pd.Series, n_trials: int) -> float:
+    """Bailey & Lopez de Prado (2014) DSR with skewness, kurtosis, and NW n_eff."""
+    r = rets.dropna().to_numpy(dtype=float)
+    if len(r) < 20:
+        return 0.0
+    std = float(r.std(ddof=1))
+    if std <= 1e-12:
+        return 0.0
+    sr_daily = float(r.mean() / std)
+    n_eff = _effective_sample_size_nw(r)
+    g3 = float(skew(r)) if np.isfinite(skew(r)) else 0.0
+    g4 = float(kurtosis(r, fisher=False)) if np.isfinite(kurtosis(r, fisher=False)) else 3.0
+
+    # Daily-scale SR standard error (Bailey & Lopez de Prado Eq. 2)
+    var_sr = max(1e-12, (1.0 - g3 * sr_daily + ((g4 - 1.0) / 4.0) * (sr_daily**2)) / max(1.0, n_eff - 1.0))
+    se_sr = float(np.sqrt(var_sr))
+
+    trials = max(1, int(n_trials))
+    if trials == 1:
+        sr_star = 0.0
+    else:
+        euler_gamma = 0.5772156649
+        z1 = norm.ppf(1.0 - 1.0 / trials)
+        z2 = norm.ppf(1.0 - 1.0 / (trials * np.e))
+        sr_star = float(se_sr * ((1.0 - euler_gamma) * z1 + euler_gamma * z2))
+    return float(norm.cdf((sr_daily - sr_star) / max(se_sr, 1e-9)))
+
+
+def _block_placebo_pvalue(excess_ret: pd.Series, n_perm: int = 200, block_size: int = 10) -> float:
+    """Deterministic sign-flipping block permutation placebo test (seed=0)."""
+    r = excess_ret.dropna().to_numpy(dtype=float)
+    n = len(r)
+    if n < 30:
+        return 1.0
+    obs_sr = float(r.mean() / (r.std(ddof=1) + 1e-12))
+    n_blocks = max(1, (n + block_size - 1) // block_size)
+    rng = np.random.default_rng(0)
+    ge_count = 0
+    for _ in range(n_perm):
+        signs = rng.choice([-1.0, 1.0], size=n_blocks)
+        mask = np.repeat(signs, block_size)[:n]
+        perm = r * mask
+        p_sr = float(perm.mean() / (perm.std(ddof=1) + 1e-12))
+        if p_sr >= obs_sr:
+            ge_count += 1
+    return float((ge_count + 1) / (n_perm + 1))
+
+
+def _crisis_slice_mdds(rets: pd.Series) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if rets.empty:
+        return out
+    for label, (start, end) in CRISIS_WINDOWS.items():
+        sl = rets.loc[start:end]
+        if len(sl) >= 10:
+            eq = (1.0 + sl).cumprod()
+            out[label] = float(abs((eq / eq.cummax() - 1.0).min()))
+    return out
+
+
+def _exclude_best_year_excess(excess_ret: pd.Series) -> float:
+    r = excess_ret.dropna()
+    if r.empty:
+        return 0.0
+    yearly = r.groupby(r.index.year).apply(lambda s: float((1.0 + s).prod() - 1.0))
+    if len(yearly) <= 1:
+        return float((1.0 + r).prod() - 1.0)
+    best_yr = yearly.idxmax()
+    kept = r[r.index.year != best_yr]
+    return float((1.0 + kept).prod() - 1.0)
+
+
+def _rolling_decay_status(excess_ret: pd.Series) -> str:
+    r = excess_ret.dropna()
+    if len(r) < 120:
+        return "HEALTHY"
+    tail = r.iloc[-60:]
+    prev = r.iloc[:-60]
+    tail_mean = float(tail.mean() * 252.0)
+    prev_mean = float(prev.mean() * 252.0)
+    if tail_mean < -0.10 and prev_mean > 0.0:
+        return "RETIRE_CANDIDATE"
+    if tail_mean < 0.0:
+        return "WATCH"
+    return "HEALTHY"
+
+
+def run_gate3(
+    *,
+    replay: ReplayResult,
+    pit_factors_5f: pd.DataFrame | None,
+    n_trials: int = 1,
+    pbo_cap: float = 0.50,
+) -> Gate3Result:
+    """Run strategy-level 5F NW Pure Alpha, CSCV PBO, BLP DSR, Placebo, Crisis Slices & decay."""
+    reasons: list[str] = []
+    warnings: list[str] = []
+
+    nw_alpha, nw_t = _newey_west_alpha(replay.excess_returns_1x, pit_factors_5f)
+    pbo = _cscv_pbo_proxy(replay.excess_returns_1x)
+    dsr = _deflated_sharpe_blp(replay.excess_returns_1x, n_trials=n_trials)
+    placebo_p = _block_placebo_pvalue(replay.excess_returns_1x)
+    ex_best_yr = _exclude_best_year_excess(replay.excess_returns_1x)
+    decay = _rolling_decay_status(replay.excess_returns_1x)
+    crisis_mdds = _crisis_slice_mdds(replay.daily_returns_1x)
+
+    if pbo > pbo_cap:
+        reasons.append(f"PBO_EXCEEDED: pbo_cscv={pbo:.3f} > {pbo_cap:.2f}")
+    if ex_best_yr <= 0.0:
+        reasons.append(f"EX_BEST_YEAR_NEGATIVE: cum_excess={ex_best_yr:.4f} <= 0")
+    if decay == "RETIRE_CANDIDATE":
+        reasons.append("ROLLING_DECAY_RETIRE_CANDIDATE")
+
+    if nw_t < 1.96:
+        warnings.append(f"WARN:NW_ALPHA_TSTAT_LOW (t={nw_t:.2f} < 1.96)")
+    if placebo_p > 0.05:
+        warnings.append(f"WARN:PLACEBO_PVALUE_HIGH (p={placebo_p:.3f} > 0.05)")
+    if crisis_mdds.get("2024Q1_microcap", 0.0) > 0.15:
+        warnings.append(f"WARN:2024Q1_DRAWDOWN ({crisis_mdds['2024Q1_microcap']:.1%} > 15%)")
+    if decay == "WATCH":
+        warnings.append("WARN:ROLLING_DECAY_WATCH")
+
+    return Gate3Result(
+        passed=len(reasons) == 0,
+        reasons=tuple(reasons),
+        soft_warnings=tuple(warnings),
+        nw_alpha_ann=nw_alpha,
+        nw_tstat=nw_t,
+        pbo_cscv=pbo,
+        dsr=dsr,
+        placebo_pvalue=placebo_p,
+        n_trials_used=max(1, int(n_trials)),
+        ex_best_year_cum_excess=ex_best_yr,
+        decay_status=decay,
+        crisis_mdds=crisis_mdds,
+    )

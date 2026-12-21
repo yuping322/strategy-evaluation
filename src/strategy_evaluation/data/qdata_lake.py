@@ -1,0 +1,320 @@
+"""Read-only, forward/backward-compatible adapter for qdata / Shared_Quant_Market_Data_FullA ZSTD Parquet lake."""
+
+from __future__ import annotations
+
+import gc
+import os
+import re
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ENV_QDATA_ROOT = "QDATA_ROOT"
+LAKE_SUBDIRS = ("", "daily", "quarterly", "meta", "event", "macro")
+_YEAR_RE = re.compile(r"(19\d{2}|20\d{2})")
+
+
+class QDataLakeError(FileNotFoundError):
+    """Raised when qdata root or required market_data table cannot be located."""
+
+
+def canonicalize_a_share_symbol(raw: str) -> str:
+    """Normalize 'sz.000001' / '000001.SZ' / 'SH.600000' -> '000001.SZ' / '600000.SH'."""
+    s = str(raw).strip().upper()
+    if "." not in s:
+        return s
+    left, right = s.split(".", 1)
+    if left in {"SH", "SZ", "BJ"} and right.isdigit():
+        return f"{right}.{left}"
+    return s
+
+
+def _resolve_table_dir(qdata_root: Path, table_name: str) -> Path:
+    candidates: list[Path] = []
+    for base in (qdata_root / "market_data", qdata_root):
+        for sub in LAKE_SUBDIRS:
+            p = (base / sub / table_name) if sub else (base / table_name)
+            candidates.append(p)
+            candidates.append(p.with_suffix(".parquet"))
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    raise QDataLakeError(
+        f"qdata table {table_name!r} not found under {qdata_root} "
+        f"(checked market_data/{{daily,quarterly,meta,event,macro}}/{table_name})"
+    )
+
+
+def _normalize_date_col(series: pd.Series) -> pd.Series:
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return pd.to_datetime(series)
+    s_str = series.astype(str).str.strip()
+    if len(s_str) > 0 and s_str.iloc[0].isdigit() and len(s_str.iloc[0]) == 8:
+        return pd.to_datetime(s_str, format="%Y%m%d", errors="coerce")
+    return pd.to_datetime(s_str, errors="coerce")
+
+
+def _prune_partition_files(
+    files: list[Path],
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    as_of: str | pd.Timestamp | None = None,
+) -> list[Path]:
+    """Skip partition files whose filename year (YYYY) falls strictly outside [start_date, end_date]."""
+    min_yr = pd.Timestamp(start_date).year if start_date is not None else None
+    max_yr: int | None = None
+    if end_date is not None:
+        max_yr = pd.Timestamp(end_date).year
+    if as_of is not None:
+        as_of_yr = pd.Timestamp(as_of).year
+        max_yr = as_of_yr if max_yr is None else min(max_yr, as_of_yr)
+    if min_yr is None and max_yr is None:
+        return files
+
+    kept: list[Path] = []
+    for f in files:
+        m = _YEAR_RE.search(f.stem)
+        if m is None:
+            kept.append(f)
+            continue
+        f_yr = int(m.group(1))
+        if min_yr is not None and f_yr < min_yr:
+            continue
+        if max_yr is not None and f_yr > max_yr:
+            continue
+        kept.append(f)
+    return kept or files
+
+
+def load_qdata_table(
+    qdata_root: str | Path | None,
+    table_name: str,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    as_of: str | pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Load a partitioned ZSTD Parquet table from Shared_Quant_Market_Data_FullA with partition pruning & strict PIT."""
+    resolved = qdata_root or os.environ.get(ENV_QDATA_ROOT)
+    if not resolved:
+        raise QDataLakeError(f"qdata root not specified; pass --qdata-root or set {ENV_QDATA_ROOT}")
+    root = Path(resolved)
+    target = _resolve_table_dir(root, table_name)
+
+    if target.is_file():
+        df = pd.read_parquet(target)
+    else:
+        all_files = sorted(target.glob("*.parquet"))
+        if not all_files:
+            raise QDataLakeError(f"No .parquet partitions found in {target}")
+        files = _prune_partition_files(all_files, start_date=start_date, end_date=end_date, as_of=as_of)
+        df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+
+    # Normalize symbol column
+    for col in ("symbol", "ts_code", "stock_code"):
+        if col in df.columns:
+            df["symbol"] = df[col].map(canonicalize_a_share_symbol)
+            break
+
+    # Normalize trade_date / date column
+    for dcol in ("date", "trade_date"):
+        if dcol in df.columns:
+            df["date"] = _normalize_date_col(df[dcol])
+            break
+
+    # Strict PIT guard on announcement/known_at dates if present
+    if as_of is not None:
+        cutoff = pd.Timestamp(as_of)
+        for pit_col in ("known_at", "ann_date"):
+            if pit_col in df.columns:
+                pit_dt = _normalize_date_col(df[pit_col])
+                df = df[pit_dt.isna() | (pit_dt <= cutoff)]
+        if "date" in df.columns:
+            df = df[df["date"] <= cutoff]
+
+    if "date" in df.columns:
+        if start_date is not None:
+            df = df[df["date"] >= pd.Timestamp(start_date)]
+        if end_date is not None:
+            df = df[df["date"] <= pd.Timestamp(end_date)]
+
+    return df.reset_index(drop=True)
+
+
+def load_qdata_market_panel(
+    qdata_root: str | Path | None,
+    *,
+    daily_table: str = "stock_daily",
+    basic_table: str | None = "stock_basic",
+    adj_table: str | None = "adj_factor",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    as_of: str | pd.Timestamp | None = None,
+    compact: bool = False,
+) -> pd.DataFrame:
+    """Assemble standardized PIT market panel from Shared_Quant_Market_Data_FullA.
+
+    Forward & backward compatible across qdata schema versions:
+    - Nested (`market_data/daily/stock_daily`, `meta/stock_basic`) or flat layout
+    - Auto-detects Tushare 千元 (`amount`) & 手 (`volume`) vs already-normalized CNY/shares
+    - Auto-derives board-aware A-share suspension & one-line limit-up/down flags on unadjusted bars
+    - Auto-joins `adj_factor` ONLY when `adjust == 'none'` (or absent), preserving `raw_close` for lot sizing
+    - Optional `compact=True` drops auxiliary raw columns to halve RAM on multi-year Full-A backtests
+    """
+    daily = load_qdata_table(
+        qdata_root,
+        daily_table,
+        start_date=start_date,
+        end_date=end_date,
+        as_of=as_of,
+    )
+    required = {"date", "symbol", "close"}
+    missing = required - set(daily.columns)
+    if missing:
+        raise QDataLakeError(f"qdata {daily_table!r} missing required columns: {sorted(missing)}")
+
+    daily = daily.sort_values(["symbol", "date"]).drop_duplicates(subset=["date", "symbol"], keep="last")
+
+    # Preserve unadjusted raw_close for exact A-share 100-share lot sizing
+    if "raw_close" not in daily.columns:
+        daily["raw_close"] = daily["close"].astype(float)
+
+    # Detect amount/volume units (compatible with both Tushare 千元/手 AND normalized CNY/股)
+    vol_col = "volume" if "volume" in daily.columns else ("vol" if "vol" in daily.columns else None)
+    amount_cny: pd.Series | None = None
+    if "amount" in daily.columns:
+        amt = daily["amount"].astype(float)
+        if vol_col is not None:
+            vol = daily[vol_col].astype(float)
+            valid_ratio = (vol > 0.0) & (daily["raw_close"] > 0.0) & (amt > 0.0)
+            if valid_ratio.any():
+                med_ratio = float(np.median(amt[valid_ratio] / (daily["raw_close"][valid_ratio] * vol[valid_ratio])))
+                if 0.02 < med_ratio < 0.50:
+                    # Tushare: amount in 1,000 CNY, volume in 100 shares -> ratio ~= 0.10
+                    amount_cny = amt * 1000.0
+                    shares_vol = vol * 100.0
+                elif 0.50 <= med_ratio <= 2.0:
+                    # Already normalized: amount in CNY, volume in shares -> ratio ~= 1.0
+                    amount_cny = amt
+                    shares_vol = vol
+                elif 50.0 <= med_ratio <= 200.0:
+                    # amount in CNY, volume in 100-share lots -> ratio ~= 100.0
+                    amount_cny = amt
+                    shares_vol = vol * 100.0
+                else:
+                    amount_cny = amt
+                    shares_vol = vol
+                if "vwap" not in daily.columns:
+                    raw_vwap = np.where(shares_vol > 0.0, amount_cny / shares_vol, daily["raw_close"])
+                    if {"low", "high"}.issubset(daily.columns):
+                        raw_vwap = np.clip(raw_vwap, daily["low"].astype(float), daily["high"].astype(float))
+                    daily["vwap"] = raw_vwap
+            else:
+                amount_cny = amt
+        else:
+            amount_cny = amt
+        daily["amount_cny"] = amount_cny
+
+    # Compute ADV20 causally in CNY if adv20 not already materialized
+    if "adv20" not in daily.columns and amount_cny is not None:
+        daily["adv20"] = (
+            daily.groupby("symbol", sort=False)["amount_cny"]
+            .transform(lambda s: s.rolling(20, min_periods=5).mean())
+        )
+
+    # Auto-derive A-share suspension & one-line limit-up/down flags on UNADJUSTED prices
+    if "is_suspended" not in daily.columns:
+        if vol_col is not None:
+            daily["is_suspended"] = daily[vol_col].fillna(0.0) <= 0.0
+        elif "amount" in daily.columns:
+            daily["is_suspended"] = daily["amount"].fillna(0.0) <= 0.0
+
+    if ("is_limit_up" not in daily.columns or "is_limit_down" not in daily.columns) and {
+        "high",
+        "low",
+        "close",
+    }.issubset(daily.columns):
+        pre = (
+            daily["pre_close"].astype(float)
+            if "pre_close" in daily.columns
+            else daily.groupby("symbol", sort=False)["close"].shift(1)
+        )
+        codes = daily["symbol"].str.split(".").str[0]
+        limit_pct = pd.Series(0.10, index=daily.index, dtype=float)
+        limit_pct = limit_pct.mask(codes.str.startswith(("300", "301", "688", "689")), 0.20)
+        limit_pct = limit_pct.mask(
+            daily["symbol"].str.endswith(".BJ") | codes.str.startswith(("43", "83", "87", "92")),
+            0.30,
+        )
+        one_line = (daily["high"] > 0.0) & ((daily["high"] - daily["low"]).abs() <= 1e-6)
+        valid_pre = pre.notna() & (pre > 0.0)
+        if "is_limit_up" not in daily.columns:
+            daily["is_limit_up"] = valid_pre & one_line & (daily["close"] >= pre * (1.0 + limit_pct - 0.005))
+        if "is_limit_down" not in daily.columns:
+            daily["is_limit_down"] = valid_pre & one_line & (daily["close"] <= pre * (1.0 - limit_pct + 0.005))
+
+    # Apply backward adj_factor ONLY when stock_daily is unadjusted (never double-adjust!)
+    is_unadjusted = "adjust" not in daily.columns or (daily["adjust"].astype(str).str.lower() == "none").all()
+    if adj_table and is_unadjusted:
+        try:
+            adj = load_qdata_table(
+                qdata_root,
+                adj_table,
+                start_date=start_date,
+                end_date=end_date,
+                as_of=as_of,
+            )
+            if {"date", "symbol", "adj_factor"}.issubset(adj.columns):
+                adj = adj[["date", "symbol", "adj_factor"]].drop_duplicates(
+                    subset=["date", "symbol"], keep="last"
+                )
+                daily = daily.merge(adj, on=["date", "symbol"], how="left")
+                daily["adj_factor"] = (
+                    daily.groupby("symbol", sort=False)["adj_factor"].ffill().bfill().fillna(1.0)
+                )
+                for px_col in ("open", "high", "low", "close", "vwap"):
+                    if px_col in daily.columns:
+                        daily[px_col] = daily[px_col].astype(float) * daily["adj_factor"]
+        except QDataLakeError:
+            pass
+
+    # Enrich industry from stock_basic (fallback to fulla_stock_info if renamed)
+    if basic_table and "industry" not in daily.columns:
+        for bt in (basic_table, "fulla_stock_info"):
+            try:
+                basic = load_qdata_table(qdata_root, bt)
+                if {"symbol", "industry"}.issubset(basic.columns):
+                    ind_map = (
+                        basic.dropna(subset=["industry"])
+                        .drop_duplicates(subset=["symbol"], keep="last")
+                        .set_index("symbol")["industry"]
+                    )
+                    daily["industry"] = daily["symbol"].map(ind_map).fillna("UNKNOWN")
+                    break
+            except QDataLakeError:
+                continue
+
+    if compact:
+        keep = [
+            c
+            for c in (
+                "date",
+                "symbol",
+                "open",
+                "close",
+                "vwap",
+                "raw_close",
+                "adv20",
+                "industry",
+                "is_suspended",
+                "is_limit_up",
+                "is_limit_down",
+            )
+            if c in daily.columns
+        ]
+        daily = daily[keep].copy()
+        gc.collect()
+
+    return daily.reset_index(drop=True)

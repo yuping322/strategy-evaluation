@@ -1,0 +1,164 @@
+"""A-share board-aware lot sizing aligned with quant-core and sizing_parity_vectors.json."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class BoardLotRule:
+    board: str  # "MAIN" | "STAR" | "BSE"
+    min_shares: int
+    step_shares: int
+
+
+@dataclass(frozen=True)
+class SizingResult:
+    shares: dict[str, int]
+    actual_weights: dict[str, float]
+    fill_ratio: float
+    rejections: dict[str, str]
+    total_commission: float
+    invested_notional: float
+
+
+def board_lot_rule(symbol: str) -> BoardLotRule:
+    """Return A-share board lot rules: Mainboard 100/100, STAR 200/1, BSE 100/1."""
+    sym = str(symbol).strip().upper()
+    code = sym.split(".")[0]
+    if sym.endswith(".BJ") or code.startswith(("43", "83", "87", "92")):
+        return BoardLotRule(board="BSE", min_shares=100, step_shares=1)
+    if code.startswith(("688", "689")):
+        return BoardLotRule(board="STAR", min_shares=200, step_shares=1)
+    return BoardLotRule(board="MAIN", min_shares=100, step_shares=100)
+
+
+def round_buy_shares(symbol: str, target_notional: float, price: float) -> tuple[int, str | None]:
+    """Round target notional into valid A-share buy shares for the symbol's board."""
+    if not math.isfinite(price) or price <= 0.0:
+        return 0, "INVALID_PRICE"
+    if not math.isfinite(target_notional) or target_notional <= 0.0:
+        return 0, None
+    rule = board_lot_rule(symbol)
+    raw_shares = int(math.floor(target_notional / price + 1e-12))
+    if raw_shares < rule.min_shares:
+        return 0, "LOT_TOO_SMALL"
+    extra = raw_shares - rule.min_shares
+    rounded = rule.min_shares + (extra // rule.step_shares) * rule.step_shares
+    return int(rounded), None
+
+
+def compute_commission(
+    notional: float,
+    *,
+    commission_rate: float = 0.00025,
+    min_commission: float = 5.0,
+    is_sell: bool = False,
+    stamp_duty_rate: float = 0.0005,
+) -> float:
+    """Compute A-share trading fee with 5 RMB minimum commission + sell stamp duty."""
+    if notional <= 0.0 or not math.isfinite(notional):
+        return 0.0
+    comm = max(min_commission, notional * commission_rate)
+    duty = (notional * stamp_duty_rate) if is_sell else 0.0
+    return float(comm + duty)
+
+
+def apply_weight_caps(
+    target_weights: dict[str, float],
+    industries: dict[str, str] | None = None,
+    *,
+    max_single_stock_weight: float = 0.06,
+    max_industry_weight: float = 0.20,
+) -> dict[str, float]:
+    """Clip target weights to single-stock and industry caps without re-levering."""
+    clipped = {
+        sym: min(max(0.0, float(w)), max_single_stock_weight)
+        for sym, w in target_weights.items()
+        if float(w) > 0.0
+    }
+    if not industries or max_industry_weight >= 1.0:
+        return clipped
+
+    ind_totals: dict[str, float] = {}
+    for sym, w in clipped.items():
+        ind = industries.get(sym, "UNKNOWN")
+        ind_totals[ind] = ind_totals.get(ind, 0.0) + w
+
+    out: dict[str, float] = {}
+    for sym, w in clipped.items():
+        ind = industries.get(sym, "UNKNOWN")
+        tot = ind_totals.get(ind, 0.0)
+        if tot > max_industry_weight and tot > 0.0:
+            out[sym] = w * (max_industry_weight / tot)
+        else:
+            out[sym] = w
+    return out
+
+
+def size_target_portfolio(
+    cash: float,
+    target_weights: dict[str, float],
+    prices: dict[str, float],
+    industries: dict[str, str] | None = None,
+    *,
+    tranche_divisor: int = 1,
+    max_single_stock_weight: float = 0.06,
+    max_industry_weight: float = 0.20,
+    cash_buffer: float = 0.0,
+    tradable_mask: dict[str, bool] | None = None,
+    commission_rate: float = 0.00025,
+    min_commission: float = 5.0,
+) -> SizingResult:
+    """Convert target weights into exact A-share lots and fill diagnostics."""
+    if cash <= 0.0:
+        return SizingResult({}, {}, 0.0, {}, 0.0, 0.0)
+    td = max(1, int(tranche_divisor))
+    capped = apply_weight_caps(
+        target_weights,
+        industries,
+        max_single_stock_weight=max_single_stock_weight,
+        max_industry_weight=max_industry_weight,
+    )
+    deployable_cash = cash * (1.0 - max(0.0, min(0.5, cash_buffer))) / td
+    intended_notional = sum(deployable_cash * w for w in capped.values())
+    if intended_notional <= 0.0:
+        return SizingResult({}, {}, 1.0, {}, 0.0, 0.0)
+
+    shares: dict[str, int] = {}
+    rejections: dict[str, str] = {}
+    total_comm = 0.0
+    invested = 0.0
+
+    for sym in sorted(capped):
+        w = capped[sym]
+        if tradable_mask is not None and not tradable_mask.get(sym, True):
+            rejections[sym] = "UNTRADABLE"
+            continue
+        px = float(prices.get(sym, float("nan")))
+        notional = deployable_cash * w
+        qty, reason = round_buy_shares(sym, notional, px)
+        if reason is not None:
+            rejections[sym] = reason
+            continue
+        if qty > 0:
+            shares[sym] = qty
+            used = qty * px
+            invested += used
+            total_comm += compute_commission(
+                used, commission_rate=commission_rate, min_commission=min_commission, is_sell=False
+            )
+
+    actual_weights = {
+        sym: (qty * float(prices[sym])) / (cash / td) for sym, qty in shares.items()
+    }
+    fill_ratio = min(1.0, invested / intended_notional) if intended_notional > 0.0 else 1.0
+    return SizingResult(
+        shares=shares,
+        actual_weights=actual_weights,
+        fill_ratio=float(fill_ratio),
+        rejections=rejections,
+        total_commission=float(total_comm),
+        invested_notional=float(invested),
+    )

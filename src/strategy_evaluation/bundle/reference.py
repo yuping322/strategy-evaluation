@@ -1,0 +1,108 @@
+"""Loader for read-only SAA live_reference_bundle & production_feeds_catalog.json."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+DEFAULT_BUNDLE_TTL_DAYS = 30
+ENV_BUNDLE_DIR = "STRATEGY_EVAL_BUNDLE_DIR"
+
+
+class BundleMissingError(FileNotFoundError):
+    """Raised when live_reference_bundle is required but missing."""
+
+
+@dataclass(frozen=True)
+class ReferenceBundle:
+    bundle_dir: Path
+    live_engine_returns: pd.DataFrame
+    pit_factors_5f: pd.DataFrame
+    production_feeds_catalog: frozenset[str]
+    bundle_meta: dict[str, Any]
+    age_days: int
+    is_stale: bool
+
+    @property
+    def bundle_version(self) -> str:
+        return str(self.bundle_meta.get("bundle_version", "unknown"))
+
+
+def _read_table(base_dir: Path, stem: str) -> pd.DataFrame:
+    pq = base_dir / f"{stem}.parquet"
+    csv = base_dir / f"{stem}.csv"
+    if pq.exists():
+        df = pd.read_parquet(pq)
+    elif csv.exists():
+        df = pd.read_csv(csv)
+    else:
+        raise BundleMissingError(
+            f"Missing {stem}.parquet (or .csv) in reference bundle directory: {base_dir}"
+        )
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.set_index("date").sort_index()
+    else:
+        df.index = pd.to_datetime(df.index)
+        df = df.sort_index()
+    return df
+
+
+def load_reference_bundle(
+    bundle_dir: str | Path | None = None,
+    *,
+    now: datetime | None = None,
+    ttl_days: int = DEFAULT_BUNDLE_TTL_DAYS,
+) -> ReferenceBundle:
+    """Load read-only live_reference_bundle exported by SAA Paper CI."""
+    resolved = bundle_dir or os.environ.get(ENV_BUNDLE_DIR)
+    if not resolved:
+        raise BundleMissingError(
+            f"Reference bundle directory not provided. Pass --bundle-dir or set {ENV_BUNDLE_DIR}."
+        )
+    path = Path(resolved)
+    if not path.exists():
+        raise BundleMissingError(f"Reference bundle directory does not exist: {path}")
+
+    meta_path = path / "bundle_meta.json"
+    if not meta_path.exists():
+        raise BundleMissingError(f"Missing bundle_meta.json in {path}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    feeds_path = path / "production_feeds_catalog.json"
+    if feeds_path.exists():
+        feeds_raw = json.loads(feeds_path.read_text(encoding="utf-8"))
+        feeds = frozenset(str(x) for x in (feeds_raw.get("feeds") or []))
+    else:
+        feeds = frozenset(str(x) for x in (meta.get("production_feeds") or []))
+
+    live_returns = _read_table(path, "live_engine_returns")
+    pit_factors = _read_table(path, "pit_factors_5f")
+
+    generated_raw = meta.get("generated_at")
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    age_days = 0
+    if generated_raw:
+        gen_dt = datetime.fromisoformat(str(generated_raw).replace("Z", "+00:00"))
+        if gen_dt.tzinfo is None:
+            gen_dt = gen_dt.replace(tzinfo=timezone.utc)
+        age_days = max(0, (ref_now - gen_dt).days)
+    is_stale = age_days > ttl_days
+
+    return ReferenceBundle(
+        bundle_dir=path,
+        live_engine_returns=live_returns,
+        pit_factors_5f=pit_factors,
+        production_feeds_catalog=feeds,
+        bundle_meta=meta,
+        age_days=age_days,
+        is_stale=is_stale,
+    )

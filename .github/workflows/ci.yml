@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -e ".[dev]" pytest-cov
+      - name: Lint (ruff)
+        run: ruff check src tests
+      - name: Zero reverse-import architectural guard
+        run: |
+          if grep -rnE "import (short_alpha_admission|factor_evaluation|saa\.)|from (short_alpha_admission|factor_evaluation|saa\.)" src/; then
+            echo "Forbidden reverse import detected!"
+            exit 1
+          fi
+      - name: Strict pytest with coverage floor (>= 90%)
+        run: pytest -v -W error::FutureWarning -W error::RuntimeWarning --cov=strategy_evaluation --cov-fail-under=90

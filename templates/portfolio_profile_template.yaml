@@ -1,0 +1,13 @@
+portfolio_id: live_pure_equity_candidate_v1
+overlay:
+  max_single_stock_weight: 0.06
+  max_industry_weight: 0.20
+  overlap_policy: weighted_sum
+  cash_sweep_symbol: "511880.SH"
+sleeves:
+  - strategy_id: example_lowfreq_mom_v1
+    preset: compact_10
+    weight: 0.50
+  - strategy_id: example_value_quality_v1
+    preset: standard_20
+    weight: 0.50

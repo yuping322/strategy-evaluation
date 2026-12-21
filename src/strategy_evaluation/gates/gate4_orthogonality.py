@@ -1,0 +1,139 @@
+"""Gate 4: Orthogonality & marginal portfolio increment (incremental vs standalone_new_track)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from strategy_evaluation.bundle.reference import BundleMissingError, ReferenceBundle
+from strategy_evaluation.execution.replay import ReplayResult
+
+ALLOWED_ORTHO_SCOPES = ("incremental", "standalone_new_track")
+
+
+@dataclass(frozen=True)
+class Gate4Result:
+    passed: bool
+    reasons: tuple[str, ...]
+    soft_warnings: tuple[str, ...]
+    orthogonality_scope: str
+    max_corr: float
+    delta_sharpe_full: float
+    delta_mdd_full: float
+    delta_sharpe_fpe: float
+    recommended_weight_range: tuple[float, float]
+
+
+def _sharpe(s: pd.Series) -> float:
+    if len(s) < 2:
+        return 0.0
+    sd = float(s.std(ddof=1))
+    return float(s.mean() / sd * np.sqrt(252.0)) if sd > 1e-12 else 0.0
+
+
+def _mdd(s: pd.Series) -> float:
+    if len(s) == 0:
+        return 0.0
+    eq = (1.0 + s).cumprod()
+    return float(abs((eq / eq.cummax() - 1.0).min()))
+
+
+def run_gate4(
+    *,
+    replay: ReplayResult,
+    reference_bundle: ReferenceBundle | None,
+    ortho_scope: str = "incremental",
+    corr_hard_cap: float = 0.75,
+    fpe_window_days: int = 315,
+) -> Gate4Result:
+    """Evaluate orthogonal increment against SAA live engines or mark standalone_new_track."""
+    if ortho_scope not in ALLOWED_ORTHO_SCOPES:
+        raise ValueError(f"Invalid ortho_scope={ortho_scope!r}; allowed={ALLOWED_ORTHO_SCOPES}")
+
+    if ortho_scope == "standalone_new_track":
+        return Gate4Result(
+            passed=True,
+            reasons=(),
+            soft_warnings=("INFO:STANDALONE_NEW_TRACK_ONLY",),
+            orthogonality_scope="standalone_new_track",
+            max_corr=0.0,
+            delta_sharpe_full=0.0,
+            delta_mdd_full=0.0,
+            delta_sharpe_fpe=0.0,
+            recommended_weight_range=(0.10, 0.25),
+        )
+
+    if reference_bundle is None:
+        raise BundleMissingError(
+            "Gate 4 incremental mode requires live_reference_bundle; refusing to forge PASS."
+        )
+
+    warnings: list[str] = []
+    reasons: list[str] = []
+    if reference_bundle.is_stale:
+        warnings.append(f"WARN:BUNDLE_STALE (age_days={reference_bundle.age_days} > 30)")
+
+    live_df = reference_bundle.live_engine_returns
+    cand = replay.daily_returns_1x.dropna()
+    aligned = pd.concat([cand.rename("__cand__"), live_df], axis=1, join="inner").dropna()
+    if len(aligned) < 20:
+        reasons.append("ORTHO_INSUFFICIENT_OVERLAP: < 20 overlapping trading days with live bundle")
+        return Gate4Result(
+            passed=False,
+            reasons=tuple(reasons),
+            soft_warnings=tuple(warnings),
+            orthogonality_scope="incremental",
+            max_corr=1.0,
+            delta_sharpe_full=0.0,
+            delta_mdd_full=0.0,
+            delta_sharpe_fpe=0.0,
+            recommended_weight_range=(0.0, 0.0),
+        )
+
+    c_ser = aligned["__cand__"]
+    engine_cols = [c for c in aligned.columns if c != "__cand__"]
+    corrs = [float(c_ser.corr(aligned[c])) for c in engine_cols]
+    max_corr = max((x for x in corrs if np.isfinite(x)), default=0.0)
+
+    # Scan candidate weights 5%..40% blended with equal-weight live portfolio
+    base_live = aligned[engine_cols].mean(axis=1)
+    base_sr = _sharpe(base_live)
+    base_mdd = _mdd(base_live)
+
+    best_delta_sr = -1e9
+    best_delta_mdd = -1e9
+    best_w = 0.0
+    for w in (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40):
+        blend = (1.0 - w) * base_live + w * c_ser
+        d_sr = _sharpe(blend) - base_sr
+        d_mdd = base_mdd - _mdd(blend)  # positive means drawdown reduced
+        if d_sr > best_delta_sr:
+            best_delta_sr = d_sr
+            best_delta_mdd = d_mdd
+            best_w = w
+
+    fpe_slice = aligned.iloc[-min(len(aligned), fpe_window_days) :]
+    fpe_base = fpe_slice[engine_cols].mean(axis=1)
+    fpe_blend = (1.0 - max(0.10, best_w)) * fpe_base + max(0.10, best_w) * fpe_slice["__cand__"]
+    delta_sr_fpe = _sharpe(fpe_blend) - _sharpe(fpe_base)
+
+    if max_corr > corr_hard_cap and best_delta_sr <= 0.0 and best_delta_mdd <= 0.0 and delta_sr_fpe <= 0.0:
+        reasons.append(
+            f"ORTHO_REDUNDANT: max_corr={max_corr:.3f} > {corr_hard_cap:.2f} with no ΔSharpe or ΔMDD gain"
+        )
+
+    lo = max(0.05, round(best_w - 0.05, 2))
+    hi = min(0.40, round(best_w + 0.05, 2))
+    return Gate4Result(
+        passed=len(reasons) == 0,
+        reasons=tuple(reasons),
+        soft_warnings=tuple(warnings),
+        orthogonality_scope="incremental",
+        max_corr=float(max_corr),
+        delta_sharpe_full=float(best_delta_sr),
+        delta_mdd_full=float(best_delta_mdd),
+        delta_sharpe_fpe=float(delta_sr_fpe),
+        recommended_weight_range=(lo, hi),
+    )

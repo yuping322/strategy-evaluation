@@ -1,0 +1,112 @@
+{
+  "schema_version": "sizing_parity_vectors/1.0",
+  "description": "Cross-repo golden vectors shared by strategy-evaluation and short-alpha-admission CI to prevent sizing drift while quant-core stays frozen at v1.0.1.",
+  "vectors": [
+    {
+      "name": "mainboard_star_bse_exact_lots",
+      "cash": 500000.0,
+      "tranche_divisor": 1,
+      "max_single_stock_weight": 0.10,
+      "max_industry_weight": 0.50,
+      "target_weights": {
+        "600000.SH": 0.05,
+        "688001.SH": 0.05,
+        "430047.BJ": 0.05
+      },
+      "prices": {
+        "600000.SH": 10.0,
+        "688001.SH": 100.0,
+        "430047.BJ": 12.0
+      },
+      "industries": {
+        "600000.SH": "FIN",
+        "688001.SH": "TECH",
+        "430047.BJ": "IND"
+      },
+      "expected_shares": {
+        "600000.SH": 2500,
+        "688001.SH": 250,
+        "430047.BJ": 2083
+      },
+      "expected_rejections": {}
+    },
+    {
+      "name": "star_below_200_shares_rejected_lot_too_small",
+      "cash": 500000.0,
+      "tranche_divisor": 1,
+      "max_single_stock_weight": 0.06,
+      "max_industry_weight": 0.20,
+      "target_weights": {
+        "688999.SH": 0.05,
+        "000001.SZ": 0.05
+      },
+      "prices": {
+        "688999.SH": 150.0,
+        "000001.SZ": 10.0
+      },
+      "industries": {
+        "688999.SH": "TECH",
+        "000001.SZ": "FIN"
+      },
+      "expected_shares": {
+        "000001.SZ": 2500
+      },
+      "expected_rejections": {
+        "688999.SH": "LOT_TOO_SMALL"
+      }
+    },
+    {
+      "name": "tranche_divisor_3_and_industry_cap_20pct",
+      "cash": 900000.0,
+      "tranche_divisor": 3,
+      "max_single_stock_weight": 0.15,
+      "max_industry_weight": 0.20,
+      "target_weights": {
+        "000001.SZ": 0.15,
+        "000002.SZ": 0.15
+      },
+      "prices": {
+        "000001.SZ": 10.0,
+        "000002.SZ": 10.0
+      },
+      "industries": {
+        "000001.SZ": "BANK",
+        "000002.SZ": "BANK"
+      },
+      "expected_shares": {
+        "000001.SZ": 3000,
+        "000002.SZ": 3000
+      },
+      "expected_rejections": {}
+    },
+    {
+      "name": "untradable_and_invalid_price_rejected",
+      "cash": 500000.0,
+      "tranche_divisor": 1,
+      "max_single_stock_weight": 0.10,
+      "max_industry_weight": 0.50,
+      "target_weights": {
+        "600001.SH": 0.05,
+        "600002.SH": 0.05,
+        "600003.SH": 0.05
+      },
+      "prices": {
+        "600001.SH": 10.0,
+        "600002.SH": 0.0,
+        "600003.SH": 10.0
+      },
+      "tradable_mask": {
+        "600001.SH": false,
+        "600002.SH": true,
+        "600003.SH": true
+      },
+      "expected_shares": {
+        "600003.SH": 2500
+      },
+      "expected_rejections": {
+        "600001.SH": "UNTRADABLE",
+        "600002.SH": "INVALID_PRICE"
+      }
+    }
+  ]
+}
