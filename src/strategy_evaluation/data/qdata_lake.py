@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import os
 import re
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,18 @@ import pandas as pd
 ENV_QDATA_ROOT = "QDATA_ROOT"
 LAKE_SUBDIRS = ("", "daily", "quarterly", "meta", "event", "macro")
 _YEAR_RE = re.compile(r"(19\d{2}|20\d{2})")
+
+_BENCHMARK_ALIASES: dict[str, str] = {
+    "CSI300": "000300.SH",
+    "HS300": "000300.SH",
+    "000300.SH": "000300.SH",
+    "CSI500": "000905.SH",
+    "ZZ500": "000905.SH",
+    "000905.SH": "000905.SH",
+    "CSI1000": "000852.SH",
+    "ZZ1000": "000852.SH",
+    "000852.SH": "000852.SH",
+}
 
 
 class QDataLakeError(FileNotFoundError):
@@ -113,7 +126,7 @@ def load_qdata_table(
         df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
 
     # Normalize symbol column
-    for col in ("symbol", "ts_code", "stock_code"):
+    for col in ("symbol", "ts_code", "stock_code", "index_code"):
         if col in df.columns:
             df["symbol"] = df[col].map(canonicalize_a_share_symbol)
             break
@@ -143,6 +156,39 @@ def load_qdata_table(
     return df.reset_index(drop=True)
 
 
+def load_qdata_benchmark_returns(
+    qdata_root: str | Path | None,
+    benchmark_code: str,
+    *,
+    index_table: str = "index_daily",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    as_of: str | pd.Timestamp | None = None,
+) -> pd.Series:
+    """Load daily close-to-close return series for a named A-share index (CSI300/CSI500/CSI1000)."""
+    norm_code = _BENCHMARK_ALIASES.get(
+        str(benchmark_code).strip().upper(),
+        canonicalize_a_share_symbol(benchmark_code),
+    )
+    df = load_qdata_table(
+        qdata_root,
+        index_table,
+        start_date=start_date,
+        end_date=end_date,
+        as_of=as_of,
+    )
+    if "symbol" not in df.columns or "date" not in df.columns or "close" not in df.columns:
+        raise QDataLakeError(f"qdata {index_table!r} missing required columns ['date', 'symbol', 'close']")
+    sub = df[df["symbol"] == norm_code].sort_values("date").drop_duplicates(subset=["date"], keep="last")
+    if sub.empty:
+        raise QDataLakeError(f"Benchmark {benchmark_code!r} (normalized {norm_code!r}) not found in {index_table!r}")
+    closes = pd.to_numeric(sub["close"], errors="coerce")
+    rets = closes.pct_change().fillna(0.0)
+    rets.index = pd.DatetimeIndex(sub["date"])
+    rets.name = norm_code
+    return rets
+
+
 def load_qdata_market_panel(
     qdata_root: str | Path | None,
     *,
@@ -153,11 +199,12 @@ def load_qdata_market_panel(
     end_date: str | None = None,
     as_of: str | pd.Timestamp | None = None,
     compact: bool = False,
+    require_industry: bool = False,
 ) -> pd.DataFrame:
     """Assemble standardized PIT market panel from Shared_Quant_Market_Data_FullA.
 
     Forward & backward compatible across qdata schema versions:
-    - Nested (`market_data/daily/stock_daily`, `meta/stock_basic`) or flat layout
+    - Nested (`market_data/daily/stock_daily`, `meta/stock_info`, `meta/stock_basic`) or flat layout
     - Auto-detects Tushare 千元 (`amount`) & 手 (`volume`) vs already-normalized CNY/shares
     - Auto-derives board-aware A-share suspension & one-line limit-up/down flags on unadjusted bars
     - Auto-joins `adj_factor` ONLY when `adjust == 'none'` (or absent), preserving `raw_close` for lot sizing
@@ -280,9 +327,10 @@ def load_qdata_market_panel(
         except QDataLakeError:
             pass
 
-    # Enrich industry from stock_basic (fallback to fulla_stock_info if renamed)
+    # Enrich industry from stock_basic / stock_info / meta/stock_info / fulla_stock_info
     if basic_table and "industry" not in daily.columns:
-        for bt in (basic_table, "fulla_stock_info"):
+        candidates = list(dict.fromkeys((basic_table, "stock_info", "meta/stock_info", "fulla_stock_info")))
+        for bt in candidates:
             try:
                 basic = load_qdata_table(qdata_root, bt)
                 if {"symbol", "industry"}.issubset(basic.columns):
@@ -291,10 +339,22 @@ def load_qdata_market_panel(
                         .drop_duplicates(subset=["symbol"], keep="last")
                         .set_index("symbol")["industry"]
                     )
-                    daily["industry"] = daily["symbol"].map(ind_map).fillna("UNKNOWN")
-                    break
+                    if len(ind_map) > 0:
+                        daily["industry"] = daily["symbol"].map(ind_map).fillna("UNKNOWN")
+                        break
             except QDataLakeError:
                 continue
+
+    if "industry" not in daily.columns or (daily["industry"].astype(str) == "UNKNOWN").all():
+        msg = (
+            f"industry column missing or 100% UNKNOWN after checking "
+            f"{(basic_table, 'stock_info', 'meta/stock_info', 'fulla_stock_info')}; "
+            "max_industry_weight checks will be degraded"
+        )
+        if require_industry:
+            raise QDataLakeError(msg)
+        if basic_table:
+            warnings.warn(msg, UserWarning, stacklevel=2)
 
     if compact:
         keep = [

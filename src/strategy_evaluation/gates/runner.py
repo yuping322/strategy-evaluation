@@ -18,7 +18,12 @@ from strategy_evaluation.contracts.protocol import (
     compute_weights_sha256,
     validate_target_weights_frame,
 )
-from strategy_evaluation.execution.replay import ReplayConfig, run_strategy_replay
+from strategy_evaluation.execution.replay import (
+    PreparedMarketPanel,
+    ReplayConfig,
+    prepare_market_panel,
+    run_strategy_replay,
+)
 from strategy_evaluation.gates.gate1_contract_causality import run_gate1
 from strategy_evaluation.gates.gate2_tradability_stress import run_gate2
 from strategy_evaluation.gates.gate3_overfit_alpha import run_gate3
@@ -32,10 +37,30 @@ from strategy_evaluation.passport.schema import (
 )
 
 
+def _should_expand_hold_days(
+    norm_w: pd.DataFrame,
+    panel: PreparedMarketPanel,
+    card: StrategyCard,
+) -> int:
+    """Infer whether sparse periodic rebalance signals should be expanded across card.hold_days."""
+    if card.rebalance_type != "periodic" or card.hold_days <= 1 or norm_w.empty:
+        return 1
+    sig_dates = pd.to_datetime(norm_w["date"]).dt.normalize().nunique()
+    if sig_dates == 0:
+        return 1
+    d_min = pd.to_datetime(norm_w["date"]).min()
+    d_max = pd.to_datetime(norm_w["date"]).max()
+    span_days = int(((panel.close_mat.index >= d_min) & (panel.close_mat.index <= d_max)).sum())
+    if span_days <= 0:
+        return 1
+    # If signal covers < 60% of trading days in its active span, it is rebalance-date-only -> expand
+    return card.hold_days if (sig_dates / span_days) < 0.60 else 1
+
+
 def evaluate_strategy(
     *,
     card: StrategyCard,
-    market_data: pd.DataFrame,
+    market_data: pd.DataFrame | None = None,
     mode: str,
     builder: StrategyBuilder | None = None,
     signals_df: pd.DataFrame | None = None,
@@ -45,10 +70,18 @@ def evaluate_strategy(
     output_dir: str | Path = "artifacts/strategy_eval",
     ledger_path: str | Path = "var/strategy_eval/trial_ledger.jsonl",
     passport_ttl_days: int = 90,
+    benchmark_returns: pd.Series | None = None,
+    benchmark_name: str | None = None,
+    prepared_panel: PreparedMarketPanel | None = None,
+    carry_forward_weights: bool = False,
 ) -> StrategyPassport:
     """Run Gate 1-5 across all declared presets (<=3), persist weights & issue StrategyPassport."""
     if mode not in ("entrypoint", "signals"):
         raise ValueError(f"mode must be 'entrypoint' or 'signals', got {mode!r}")
+    if market_data is None and prepared_panel is None:
+        raise ValueError("Either market_data or prepared_panel must be provided")
+    if mode == "entrypoint" and market_data is None:
+        raise ValueError("entrypoint mode requires raw market_data DataFrame")
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -92,6 +125,10 @@ def evaluate_strategy(
         )
         return passport
 
+    # Prepare panel once across all presets (reusing caller-supplied PreparedMarketPanel if provided)
+    panel = prepared_panel if prepared_panel is not None else prepare_market_panel(market_data)  # type: ignore[arg-type]
+    eff_bench_name = benchmark_name or (card.benchmark if benchmark_returns is not None and card.benchmark else "EW_FullA")
+
     gate1_fail_all_reasons: list[str] = []
     approved: list[str] = []
     rejected: dict[str, list[str]] = {}
@@ -105,6 +142,7 @@ def evaluate_strategy(
         trials_used += 1
         if mode == "entrypoint":
             assert builder is not None
+            assert market_data is not None
             ctx = StrategyContext(
                 market_data=market_data,
                 as_of=None,
@@ -124,7 +162,7 @@ def evaluate_strategy(
             card=card,
             preset=preset,
             weights_df=raw_w,
-            market_data=market_data,
+            market_data=market_data if market_data is not None else pd.DataFrame(),
             mode=mode,
             builder=builder,
             factor_manifest=factor_manifest,
@@ -169,13 +207,18 @@ def evaluate_strategy(
             )
             continue
 
+        eff_hold_days = _should_expand_hold_days(norm_w, panel, card)
         replay = run_strategy_replay(
             norm_w,
-            market_data,
+            panel,
             ReplayConfig(
                 max_single_stock_weight=card.max_single_stock_weight,
                 max_industry_weight=card.max_industry_weight,
                 tranche_divisor=preset.tranche_divisor or 1,
+                hold_days=eff_hold_days,
+                carry_forward_weights=carry_forward_weights,
+                benchmark_returns=benchmark_returns,
+                benchmark_name=eff_bench_name,
             ),
         )
         g2 = run_gate2(card=card, replay=replay)
@@ -235,7 +278,7 @@ def evaluate_strategy(
             preset_or_profile=preset.name,
             verdict="PASS" if (p_passed and mode == "entrypoint") else ("PRELIMINARY" if p_passed else "REJECT"),
             sharpe=replay.sharpe_1x,
-            meta={"excess_cagr_2x": replay.excess_cagr_2x},
+            meta={"excess_cagr_2x": replay.excess_cagr_2x, "benchmark": replay.benchmark_name},
         )
         gc.collect()
 

@@ -24,6 +24,16 @@ ALLOWED_SIGNAL_ORIGINS = ("factor", "non_factor")
 ALLOWED_FACTOR_USAGES = ("primary", "gate")
 MAX_PRESETS = 3
 
+_ENTRY_MODEL_MAP: dict[str, str] = {
+    "next_open": "t_close_to_t1_open",
+    "t_close_to_t1_open": "t_close_to_t1_open",
+    "next_vwap": "t_close_to_t1_vwap",
+    "next_close": "t_close_to_t1_vwap",
+    "t_close_to_t1_vwap": "t_close_to_t1_vwap",
+    "premarket_0915": "t1_premarket_0915",
+    "t1_premarket_0915": "t1_premarket_0915",
+}
+
 
 @dataclass(frozen=True)
 class FactorDependency:
@@ -77,6 +87,8 @@ class StrategyCard:
     family_id: str = ""
     version: str = "1.0.0"
     description: str = ""
+    hold_days: int = 1
+    benchmark: str = ""
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -176,14 +188,93 @@ def _parse_factor_deps(raw_deps: Any) -> tuple[FactorDependency, ...]:
     return tuple(out)
 
 
-def _parse_presets(data: dict[str, Any]) -> tuple[PresetSpec, ...]:
+def _is_saa_nested_schema(raw: dict[str, Any]) -> bool:
+    schema_ver = str(raw.get("schema_version", "")).strip().lower()
+    if schema_ver.startswith("strategy_card/"):
+        return True
+    nested_keys = ("data", "risk_budget", "execution", "signal_definition", "evidence")
+    return any(isinstance(raw.get(k), dict) for k in nested_keys)
+
+
+def _extract_feeds(raw: dict[str, Any]) -> tuple[str, ...]:
+    top_feeds = raw.get("required_data_feeds")
+    if top_feeds:
+        return tuple(str(f) for f in top_feeds if f)
+    data_blk = raw.get("data")
+    if isinstance(data_blk, dict):
+        sources = data_blk.get("sources") or []
+        out: list[str] = []
+        for src in sources:
+            if isinstance(src, dict):
+                name = src.get("logical_name") or src.get("name") or src.get("dataset_id")
+                if name:
+                    out.append(str(name))
+            elif isinstance(src, str) and src.strip():
+                out.append(src.strip())
+        if out:
+            return tuple(dict.fromkeys(out))
+    return ()
+
+
+def _infer_benchmark(raw: dict[str, Any], feeds: tuple[str, ...]) -> str:
+    explicit = raw.get("benchmark")
+    if explicit:
+        return str(explicit).strip()
+    sig_def = raw.get("signal_definition") if isinstance(raw.get("signal_definition"), dict) else {}
+    params = raw.get("parameters") if isinstance(raw.get("parameters"), dict) else {}
+    hints = " ".join(
+        str(x).lower()
+        for x in (
+            raw.get("strategy_id", ""),
+            sig_def.get("beta", ""),
+            params.get("pool", ""),
+            params.get("universe", ""),
+            " ".join(feeds),
+        )
+        if x
+    )
+    if "csi300" in hints or "hs300" in hints or "000300" in hints:
+        return "000300.SH"
+    if "csi500" in hints or "zz500" in hints or "000905" in hints:
+        return "000905.SH"
+    if "csi1000" in hints or "zz1000" in hints or "000852" in hints:
+        return "000852.SH"
+    return ""
+
+
+def _safe_weight(val: Any, default: float) -> float:
+    if val is None:
+        return default
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return default
+    if fval <= 0.0:
+        return default
+    return min(fval, 1.0)
+
+
+def _parse_presets(data: dict[str, Any], *, is_saa_nested: bool = False) -> tuple[PresetSpec, ...]:
     raw_presets = data.get("presets")
     top_td = data.get("tranche_divisor")
+    if top_td is None and is_saa_nested:
+        params_blk = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+        td_hint = params_blk.get("tranche_divisor", params_blk.get("n_tranches"))
+        if td_hint is not None:
+            try:
+                top_td = max(1, int(td_hint))
+            except (TypeError, ValueError):
+                top_td = 1
+        else:
+            top_td = 1
     if raw_presets is None:
+        params_dict = data.get("params")
+        if params_dict is None and is_saa_nested and isinstance(data.get("parameters"), dict):
+            params_dict = data.get("parameters")
         return (
             PresetSpec(
                 name="default",
-                params=dict(data.get("params", {}) or {}),
+                params=dict(params_dict or {}),
                 tranche_divisor=int(top_td) if top_td is not None else None,
                 description="default preset",
             ),
@@ -217,7 +308,12 @@ def _parse_presets(data: dict[str, Any]) -> tuple[PresetSpec, ...]:
 
 
 def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard:
-    """Load and parse a StrategyCard from a YAML file path or dictionary."""
+    """Load and parse a StrategyCard from a YAML file path or dictionary.
+
+    Supports both native flat strategy-evaluation cards and SAA nested
+    `strategy_card/1.1` YAML cards (data.sources, risk_budget, execution,
+    signal_definition, evidence, parameters).
+    """
     if isinstance(card_source, (str, Path)):
         raw = yaml.safe_load(Path(card_source).read_text(encoding="utf-8")) or {}
     elif isinstance(card_source, dict):
@@ -225,22 +321,99 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
     else:
         raise TypeError(f"Unsupported card_source type: {type(card_source)!r}")
 
-    feeds = raw.get("required_data_feeds") or []
+    is_saa = _is_saa_nested_schema(raw)
+    feeds = _extract_feeds(raw)
+
+    rb = raw.get("risk_budget") if isinstance(raw.get("risk_budget"), dict) else {}
+    exec_blk = raw.get("execution") if isinstance(raw.get("execution"), dict) else {}
+    sig_def = raw.get("signal_definition") if isinstance(raw.get("signal_definition"), dict) else {}
+    params_blk = raw.get("parameters") if isinstance(raw.get("parameters"), dict) else {}
+    ev_blk = raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {}
+
+    # Hold days
+    raw_hd = raw.get("hold_days")
+    if raw_hd is None:
+        raw_hd = sig_def.get("hold_days", params_blk.get("hold_days", 1))
+    try:
+        hold_days = max(1, int(raw_hd)) if raw_hd is not None else 1
+    except (TypeError, ValueError):
+        hold_days = 1
+
+    # Rebalance type
+    rebalance_type = raw.get("rebalance_type")
+    if not rebalance_type:
+        reb_hint = str(sig_def.get("rebalance", "")).lower()
+        rebalance_type = "event" if ("event" in reb_hint or "trigger" in reb_hint) else "periodic"
+
+    # Track
+    track = raw.get("track")
+    if not track:
+        if is_saa:
+            if rebalance_type == "event" or hold_days <= 3:
+                track = "event_pulse"
+            elif hold_days <= 10:
+                track = "mid_freq"
+            else:
+                track = "low_freq"
+        else:
+            track = "low_freq"
+
+    # Execution timing
+    exec_timing = raw.get("execution_timing")
+    if not exec_timing:
+        entry_model = str(exec_blk.get("entry_model", "")).strip().lower()
+        exec_timing = _ENTRY_MODEL_MAP.get(entry_model, "t_close_to_t1_vwap")
+
+    # Risk budget caps
+    max_port = _safe_weight(
+        raw.get("max_portfolio_weight", rb.get("max_portfolio_weight")),
+        0.25,
+    )
+    max_single = _safe_weight(
+        raw.get(
+            "max_single_stock_weight",
+            rb.get("max_single_name_weight", rb.get("max_single_stock_weight", params_blk.get("max_single_weight"))),
+        ),
+        0.06,
+    )
+    max_ind = _safe_weight(
+        raw.get(
+            "max_industry_weight",
+            rb.get("max_industry_weight", params_blk.get("max_industry_weight")),
+        ),
+        0.20,
+    )
+
+    # Factor deps & signal_origin
+    factor_deps = _parse_factor_deps(raw.get("factor_deps"))
+    signal_origin = raw.get("signal_origin")
+    if not signal_origin:
+        if is_saa and not factor_deps:
+            signal_origin = "non_factor"
+        else:
+            signal_origin = "factor"
+
+    family_id = str(raw.get("family_id") or ev_blk.get("experiment_family") or "")
+    description = str(raw.get("description") or raw.get("display_name") or "")
+    benchmark = _infer_benchmark(raw, feeds)
+
     return StrategyCard(
         strategy_id=str(raw.get("strategy_id", "")),
-        track=str(raw.get("track", "low_freq")),
-        rebalance_type=str(raw.get("rebalance_type", "periodic")),
-        execution_timing=str(raw.get("execution_timing", "t_close_to_t1_vwap")),
-        required_data_feeds=tuple(str(f) for f in feeds),
-        max_portfolio_weight=float(raw.get("max_portfolio_weight", 0.25)),
-        max_single_stock_weight=float(raw.get("max_single_stock_weight", 0.06)),
-        max_industry_weight=float(raw.get("max_industry_weight", 0.20)),
-        signal_origin=str(raw.get("signal_origin", "factor")),
-        factor_deps=_parse_factor_deps(raw.get("factor_deps")),
-        presets=_parse_presets(raw),
-        family_id=str(raw.get("family_id", "")),
+        track=str(track),
+        rebalance_type=str(rebalance_type),
+        execution_timing=str(exec_timing),
+        required_data_feeds=feeds,
+        max_portfolio_weight=max_port,
+        max_single_stock_weight=max_single,
+        max_industry_weight=max_ind,
+        signal_origin=str(signal_origin),
+        factor_deps=factor_deps,
+        presets=_parse_presets(raw, is_saa_nested=is_saa),
+        family_id=family_id,
         version=str(raw.get("version", "1.0.0")),
-        description=str(raw.get("description", "")),
+        description=description,
+        hold_days=hold_days,
+        benchmark=benchmark,
         raw=raw,
     )
 

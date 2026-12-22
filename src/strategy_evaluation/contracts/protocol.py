@@ -11,8 +11,13 @@ import numpy as np
 import pandas as pd
 
 from strategy_evaluation.contracts.card import StrategyCard
+from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
 
 REQUIRED_WEIGHT_COLUMNS = ("date", "symbol", "weight")
+
+_DATE_ALIASES = ("signal_date", "trade_date")
+_SYMBOL_ALIASES = ("stock_code", "ts_code")
+_WEIGHT_ALIASES = ("target_weight",)
 
 
 @dataclass
@@ -49,18 +54,47 @@ def load_entrypoint(spec: str) -> StrategyBuilder:
     return obj  # type: ignore[return-value]
 
 
+def normalize_signals_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize SAA signal_board/1.1 or Tushare-style signal frames to canonical ['date', 'symbol', 'weight'].
+
+    Maps:
+      - signal_date / trade_date -> date
+      - stock_code / ts_code -> symbol (and normalizes 'sz.002901' -> '002901.SZ')
+      - target_weight -> weight
+    """
+    out = df.copy()
+    if "date" not in out.columns:
+        for alias in _DATE_ALIASES:
+            if alias in out.columns:
+                out["date"] = out[alias]
+                break
+    if "symbol" not in out.columns:
+        for alias in _SYMBOL_ALIASES:
+            if alias in out.columns:
+                out["symbol"] = out[alias]
+                break
+    if "weight" not in out.columns:
+        for alias in _WEIGHT_ALIASES:
+            if alias in out.columns:
+                out["weight"] = out[alias]
+                break
+    if "symbol" in out.columns and len(out) > 0:
+        out["symbol"] = out["symbol"].map(canonicalize_a_share_symbol)
+    return out
+
+
 def validate_target_weights_frame(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    """Validate and normalize a target weights DataFrame."""
+    """Validate and normalize a target weights DataFrame (supports native & SAA signal_board/1.1)."""
     errs: list[str] = []
     if not isinstance(df, pd.DataFrame):
         return pd.DataFrame(columns=list(REQUIRED_WEIGHT_COLUMNS)), [
             f"builder must return pandas.DataFrame, got {type(df)!r}"
         ]
-    missing = [c for c in REQUIRED_WEIGHT_COLUMNS if c not in df.columns]
+    out = normalize_signals_frame(df)
+    missing = [c for c in REQUIRED_WEIGHT_COLUMNS if c not in out.columns]
     if missing:
         errs.append(f"target weights frame missing required columns: {missing}")
-        return df, errs
-    out = df.copy()
+        return out, errs
     out["date"] = pd.to_datetime(out["date"])
     out["symbol"] = out["symbol"].astype(str)
     out["weight"] = pd.to_numeric(out["weight"], errors="coerce")
@@ -86,7 +120,7 @@ def compute_weights_sha256(df: pd.DataFrame) -> str:
     """Compute a deterministic SHA-256 hash over canonicalized (date, symbol, weight) rows."""
     if df.empty:
         return hashlib.sha256(b"EMPTY").hexdigest()
-    norm = df.loc[:, ["date", "symbol", "weight"]].copy()
+    norm = normalize_signals_frame(df).loc[:, ["date", "symbol", "weight"]].copy()
     norm["date"] = pd.to_datetime(norm["date"]).dt.strftime("%Y-%m-%d")
     norm["symbol"] = norm["symbol"].astype(str)
     norm["weight"] = norm["weight"].astype(float).round(8)
