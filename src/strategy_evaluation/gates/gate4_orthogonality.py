@@ -46,6 +46,10 @@ def run_gate4(
     reference_bundle: ReferenceBundle | None,
     ortho_scope: str = "incremental",
     corr_hard_cap: float = 0.75,
+    corr_extreme_cap: float = 0.85,
+    min_delta_sr_when_corr_high: float = 0.02,
+    min_delta_mdd_when_corr_high: float = 0.005,
+    min_delta_sr_fpe_when_extreme: float = 0.10,
     fpe_window_days: int = 315,
 ) -> Gate4Result:
     """Evaluate orthogonal increment against SAA live engines or mark standalone_new_track."""
@@ -119,9 +123,22 @@ def run_gate4(
     fpe_blend = (1.0 - max(0.10, best_w)) * fpe_base + max(0.10, best_w) * fpe_slice["__cand__"]
     delta_sr_fpe = _sharpe(fpe_blend) - _sharpe(fpe_base)
 
-    if max_corr > corr_hard_cap and best_delta_sr <= 0.0 and best_delta_mdd <= 0.0 and delta_sr_fpe <= 0.0:
+    # Hard redundancy redline:
+    # 1) Extreme correlation (>0.85) requires substantial FPE Sharpe lift (>= +0.10)
+    if max_corr > corr_extreme_cap and delta_sr_fpe < min_delta_sr_fpe_when_extreme:
         reasons.append(
-            f"ORTHO_REDUNDANT: max_corr={max_corr:.3f} > {corr_hard_cap:.2f} with no ΔSharpe or ΔMDD gain"
+            f"ORTHO_HIGH_CORR_REDUNDANT: max_corr={max_corr:.3f} > {corr_extreme_cap:.2f} "
+            f"with insufficient FPE ΔSharpe ({delta_sr_fpe:+.3f} < +{min_delta_sr_fpe_when_extreme:.2f})"
+        )
+    # 2) High correlation (>0.75) requires meaningful (non-noise) ΔSharpe or ΔMDD gain
+    elif (
+        max_corr > corr_hard_cap
+        and best_delta_sr < min_delta_sr_when_corr_high
+        and best_delta_mdd < min_delta_mdd_when_corr_high
+        and delta_sr_fpe < min_delta_sr_when_corr_high
+    ):
+        reasons.append(
+            f"ORTHO_REDUNDANT: max_corr={max_corr:.3f} > {corr_hard_cap:.2f} with no meaningful ΔSharpe or ΔMDD gain"
         )
 
     lo = max(0.05, round(best_w - 0.05, 2))

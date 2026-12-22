@@ -83,6 +83,8 @@ def evaluate_portfolio(
     output_dir: str | Path = "artifacts/portfolio_eval",
     ledger_path: str | Path = "var/strategy_eval/trial_ledger.jsonl",
     passport_ttl_days: int = 90,
+    benchmark_returns: pd.Series | None = None,
+    benchmark_name: str | None = None,
 ) -> PortfolioPassport:
     """Verify approved presets, run cross-strategy netting & issue PortfolioPassport + locked profile."""
     if fpe_release_path is not None:
@@ -230,6 +232,8 @@ def evaluate_portfolio(
             max_single_stock_weight=overlay.max_single_stock_weight,
             max_industry_weight=overlay.max_industry_weight,
             tranche_divisor=1,
+            benchmark_returns=benchmark_returns,
+            benchmark_name=benchmark_name,
         ),
     )
 

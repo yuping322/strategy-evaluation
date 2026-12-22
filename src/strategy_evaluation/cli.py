@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -14,7 +15,11 @@ from strategy_evaluation.bundle.reference import load_reference_bundle
 from strategy_evaluation.contracts.card import load_strategy_card
 from strategy_evaluation.contracts.factor_manifest import load_factor_manifest
 from strategy_evaluation.contracts.protocol import load_entrypoint
-from strategy_evaluation.data.qdata_lake import load_qdata_market_panel
+from strategy_evaluation.data.qdata_lake import (
+    QDataLakeError,
+    load_qdata_benchmark_returns,
+    load_qdata_market_panel,
+)
 from strategy_evaluation.gates.portfolio_runner import evaluate_portfolio
 from strategy_evaluation.gates.runner import evaluate_strategy
 from strategy_evaluation.passport.schema import (
@@ -42,6 +47,31 @@ def _load_market_data_from_args(args: argparse.Namespace) -> pd.DataFrame:
     raise ValueError("Must supply either --qdata-root (Shared_Quant_Market_Data_FullA) or --market-data")
 
 
+def _load_benchmark_from_args(
+    args: argparse.Namespace, default_benchmark: str | None = None
+) -> tuple[pd.Series | None, str | None]:
+    bench_code = getattr(args, "benchmark", None) or default_benchmark
+    if not bench_code or not getattr(args, "qdata_root", None):
+        return None, bench_code
+    if str(bench_code).strip().upper() in ("EW_FULLA", "EQUAL_WEIGHT"):
+        return None, "EW_FullA"
+    try:
+        ser = load_qdata_benchmark_returns(
+            args.qdata_root,
+            str(bench_code),
+            start_date=getattr(args, "start_date", None),
+            end_date=getattr(args, "end_date", None),
+        )
+        return ser, str(bench_code)
+    except QDataLakeError as exc:
+        warnings.warn(
+            f"Dynamic benchmark {bench_code!r} could not be loaded from qdata_root ({exc}); falling back to EW_FullA",
+            UserWarning,
+            stacklevel=2,
+        )
+        return None, None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="strategy-eval",
@@ -59,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     data_grp.add_argument("--market-data", help="Path to flat PIT market data parquet/csv.")
     p_check.add_argument("--start-date", help="Optional start date (YYYY-MM-DD) for qdata lake.")
     p_check.add_argument("--end-date", help="Optional end date (YYYY-MM-DD) for qdata lake.")
+    p_check.add_argument("--benchmark", help="Optional benchmark override (e.g. CSI300, CSI500, CSI800, CSI1000, CSI1800).")
     p_check.add_argument("--factor-manifest", help="Path to admitted_factors_manifest.json.")
     p_check.add_argument("--bundle-dir", help="Path to read-only live_reference_bundle directory.")
     p_check.add_argument(
@@ -79,6 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     pdata_grp.add_argument("--market-data", help="Path to flat PIT market data parquet/csv.")
     p_port.add_argument("--start-date", help="Optional start date (YYYY-MM-DD) for qdata lake.")
     p_port.add_argument("--end-date", help="Optional end date (YYYY-MM-DD) for qdata lake.")
+    p_port.add_argument("--benchmark", help="Optional benchmark override (e.g. CSI300, CSI500, CSI800, CSI1000, CSI1800).")
     p_port.add_argument("--bundle-dir", help="Path to read-only live_reference_bundle directory.")
     p_port.add_argument(
         "--ortho-scope",
@@ -107,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         card = load_strategy_card(args.card)
         md = _load_market_data_from_args(args)
+        bench_ret, bench_name = _load_benchmark_from_args(args, default_benchmark=card.benchmark)
         mf = load_factor_manifest(args.factor_manifest) if args.factor_manifest else None
         bundle = load_reference_bundle(args.bundle_dir) if args.bundle_dir else None
         if args.entrypoint:
@@ -121,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
                 ortho_scope=args.ortho_scope,
                 output_dir=args.output_dir,
                 ledger_path=args.ledger_path,
+                benchmark_returns=bench_ret,
+                benchmark_name=bench_name,
             )
         else:
             sig = _read_frame(args.signals)
@@ -134,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
                 ortho_scope=args.ortho_scope,
                 output_dir=args.output_dir,
                 ledger_path=args.ledger_path,
+                benchmark_returns=bench_ret,
+                benchmark_name=bench_name,
             )
         print(
             json.dumps(
@@ -149,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "portfolio":
         md = _load_market_data_from_args(args)
+        bench_ret, bench_name = _load_benchmark_from_args(args, default_benchmark=None)
         bundle = load_reference_bundle(args.bundle_dir) if args.bundle_dir else None
         pp = evaluate_portfolio(
             profile_source=args.profile,
@@ -159,6 +197,8 @@ def main(argv: list[str] | None = None) -> int:
             ortho_scope=args.ortho_scope,
             output_dir=args.output_dir,
             ledger_path=args.ledger_path,
+            benchmark_returns=bench_ret,
+            benchmark_name=bench_name,
         )
         print(
             json.dumps(

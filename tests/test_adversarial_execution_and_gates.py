@@ -115,7 +115,8 @@ def test_replay_and_gate2_flag_illiquid_adv20_share() -> None:
     )
     g2 = run_gate2(card=card, replay=replay)
     assert g2.illiquid_weight_share > 0.10
-    assert any("WARN:ILLIQUID_ADV20_SHARE" in w for w in g2.soft_warnings)
+    assert not g2.passed
+    assert any("ILLIQUID_WEIGHT_EXCEEDED" in r for r in g2.reasons)
 
 
 def test_gate1_rolling_warmup_passes_and_lookahead_after_warmup_fails() -> None:
@@ -270,4 +271,5 @@ def test_gate3_placebo_and_crisis_2024q1_warning() -> None:
     g3 = run_gate3(replay=dummy_replay, pit_factors_5f=None, n_trials=1)
     assert "2024Q1_microcap" in g3.crisis_mdds
     assert g3.crisis_mdds["2024Q1_microcap"] > 0.15
-    assert any("WARN:2024Q1_DRAWDOWN" in w for w in g3.soft_warnings)
+    assert not g3.passed
+    assert any("CRISIS_2024Q1_MDD_FAIL" in r for r in g3.reasons)

@@ -8,6 +8,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from strategy_evaluation.bundle.reference import ReferenceBundle
@@ -38,24 +39,84 @@ from strategy_evaluation.passport.schema import (
 )
 
 
-def _should_expand_hold_days(
+def _mean_consecutive_weight_overlap(norm_w: pd.DataFrame) -> float:
+    """Measure average consecutive-signal-day portfolio overlap in [0, 1].
+
+    Daily target-portfolio frames (already held/smoothed) have high day-over-day overlap (>= 0.85),
+    whereas daily new-entry cohort signals (e.g. e5c emitting fresh daily entries held for H days)
+    turn over substantially from day to day (< 0.85).
+    """
+    if norm_w.empty:
+        return 1.0
+    w = norm_w.copy()
+    w["date"] = pd.to_datetime(w["date"]).dt.normalize()
+    dates = sorted(w["date"].unique())
+    if len(dates) < 3:
+        return 1.0
+    # Sample up to 30 consecutive pairs for O(1) speed
+    step = max(1, (len(dates) - 1) // 30)
+    by_date = {
+        dt: grp.set_index("symbol")["weight"].to_dict()
+        for dt, grp in w.groupby("date", sort=False)
+    }
+    overlaps: list[float] = []
+    for i in range(1, len(dates), step):
+        prev_d = by_date.get(dates[i - 1], {})
+        cur_d = by_date.get(dates[i], {})
+        denom = max(sum(cur_d.values()), sum(prev_d.values()), 1e-12)
+        inter = sum(min(cur_d.get(k, 0.0), prev_d.get(k, 0.0)) for k in set(cur_d) & set(prev_d))
+        overlaps.append(inter / denom)
+    return float(np.mean(overlaps)) if overlaps else 1.0
+
+
+def _resolve_replay_semantics(
     norm_w: pd.DataFrame,
     panel: PreparedMarketPanel,
     card: StrategyCard,
-) -> int:
-    """Infer whether sparse periodic rebalance signals should be expanded across card.hold_days."""
-    if card.rebalance_type != "periodic" or card.hold_days <= 1 or norm_w.empty:
-        return 1
+    carry_forward_override: bool,
+) -> tuple[int, bool]:
+    """Resolve (hold_days, carry_forward_weights) cleanly from card.signal_semantics and signal cadence.
+
+    Fixes two v0.3.2 replay distortions:
+    1) Monthly/periodic rebalance strategies no longer liquidate to 0% cash on 21-23 trading day months
+       (defaults to carry_forward_weights=True when rebalance_type=='periodic' and signals are sparse).
+    2) Daily-entry cohort strategies (e.g., e5c with hold_days=10) are expanded across hold_days
+       instead of being forced into 1-day full-portfolio round-trips.
+    """
+    sem = getattr(card, "signal_semantics", "auto") or "auto"
+    if sem == "entry_cohort":
+        return max(1, int(card.hold_days)), False
+    if sem == "target_portfolio":
+        return 1, (card.rebalance_type == "periodic" or carry_forward_override)
+
+    if carry_forward_override:
+        return 1, True
+    if norm_w.empty:
+        return 1, False
+
+    if card.rebalance_type == "event":
+        return max(1, int(card.hold_days)), False
+
+    # Periodic strategy with auto semantics
     sig_dates = pd.to_datetime(norm_w["date"]).dt.normalize().nunique()
-    if sig_dates == 0:
-        return 1
     d_min = pd.to_datetime(norm_w["date"]).min()
     d_max = pd.to_datetime(norm_w["date"]).max()
     span_days = int(((panel.close_mat.index >= d_min) & (panel.close_mat.index <= d_max)).sum())
     if span_days <= 0:
-        return 1
-    # If signal covers < 60% of trading days in its active span, it is rebalance-date-only -> expand
-    return card.hold_days if (sig_dates / span_days) < 0.60 else 1
+        return 1, False
+
+    coverage = sig_dates / span_days
+    if coverage < 0.60:
+        # Sparse periodic rebalance dates (monthly/biweekly/N-day): carry forward cleanly until next rebalance
+        return 1, True
+
+    # Dense daily signals on a periodic strategy with hold_days > 1:
+    # distinguish daily-entry cohorts (low day-to-day overlap) from already-smoothed daily target portfolios.
+    if int(card.hold_days) > 1:
+        overlap = _mean_consecutive_weight_overlap(norm_w)
+        if overlap < 0.85:
+            return int(card.hold_days), False
+    return 1, False
 
 
 def evaluate_strategy(
@@ -210,7 +271,9 @@ def evaluate_strategy(
             )
             continue
 
-        eff_hold_days = _should_expand_hold_days(norm_w, panel, card)
+        eff_hold_days, eff_carry_fwd = _resolve_replay_semantics(
+            norm_w, panel, card, carry_forward_weights
+        )
         replay = run_strategy_replay(
             norm_w,
             panel,
@@ -219,7 +282,8 @@ def evaluate_strategy(
                 max_industry_weight=card.max_industry_weight,
                 tranche_divisor=preset.tranche_divisor or 1,
                 hold_days=eff_hold_days,
-                carry_forward_weights=carry_forward_weights,
+                carry_forward_weights=eff_carry_fwd,
+                enforce_risk_caps=True,
                 benchmark_returns=benchmark_returns,
                 benchmark_name=eff_bench_name,
             ),

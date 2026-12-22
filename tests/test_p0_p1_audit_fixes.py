@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pytest
 
 from strategy_evaluation.contracts.card import load_strategy_card
 from strategy_evaluation.contracts.protocol import (
-    normalize_signals_frame,
     validate_target_weights_frame,
 )
 from strategy_evaluation.data.qdata_lake import (
@@ -214,7 +212,9 @@ def test_p1_2_sell_locked_preserves_locked_weight_and_prepared_panel_parity(tmp_
         index=dates,
         columns=["A", "B", "C"],
     )
-    actual, blocked, locked = _apply_a_share_execution_locks(desired, None, None, ldn)
+    actual, blocked, locked, buy_attempts, sell_attempts = _apply_a_share_execution_locks(desired, None, None, ldn)
+    assert buy_attempts >= 1
+    assert sell_attempts >= 1
     assert locked == 1
     assert blocked == 0
     # Stock A was sell_locked at 0.6 -> MUST remain 0.6, while B & C share remaining 0.4 budget!

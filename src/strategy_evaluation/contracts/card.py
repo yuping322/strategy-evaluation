@@ -22,6 +22,7 @@ ALLOWED_EXECUTION_TIMINGS = (
 ALLOWED_REBALANCE_TYPES = ("periodic", "event")
 ALLOWED_SIGNAL_ORIGINS = ("factor", "non_factor")
 ALLOWED_FACTOR_USAGES = ("primary", "gate", "overlay")
+ALLOWED_SIGNAL_SEMANTICS = ("auto", "target_portfolio", "entry_cohort")
 MAX_PRESETS = 3
 ALLOWED_QUALIFIED_FUNCTIONS = ("RETURN", "PROTECTION", "DIVERSIFICATION", "EXECUTION")
 ALLOWED_IMPLEMENTATION_FORMS = ("STANDALONE", "OVERLAY", "TIMING")
@@ -96,6 +97,7 @@ class StrategyCard:
     max_gross_capacity_cny: float | None = None
     style_groups: tuple[str, ...] = ()
     approved_horizons: tuple[str, ...] = ("5D", "20D")
+    signal_semantics: str = "auto"
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -117,6 +119,11 @@ class StrategyCard:
             errs.append(
                 f"invalid execution_timing={self.execution_timing!r}; "
                 f"allowed={ALLOWED_EXECUTION_TIMINGS}"
+            )
+        if self.signal_semantics not in ALLOWED_SIGNAL_SEMANTICS:
+            errs.append(
+                f"invalid signal_semantics={self.signal_semantics!r}; "
+                f"allowed={ALLOWED_SIGNAL_SEMANTICS}"
             )
         if not self.required_data_feeds:
             errs.append("required_data_feeds must declare at least one feed")
@@ -171,6 +178,7 @@ class StrategyCard:
             "track": self.track,
             "rebalance_type": self.rebalance_type,
             "execution_timing": self.execution_timing,
+            "signal_semantics": self.signal_semantics,
             "required_data_feeds": sorted(self.required_data_feeds),
             "max_portfolio_weight": round(float(self.max_portfolio_weight), 6),
             "max_single_stock_weight": round(float(self.max_single_stock_weight), 6),
@@ -253,6 +261,10 @@ def _infer_benchmark(raw: dict[str, Any], feeds: tuple[str, ...]) -> str:
         )
         if x
     )
+    if "csi1800" in hints or "zz1800" in hints:
+        return "CSI1800"
+    if "csi800" in hints or "zz800" in hints or "000906" in hints:
+        return "CSI800"
     if "csi300" in hints or "hs300" in hints or "000300" in hints:
         return "000300.SH"
     if "csi500" in hints or "zz500" in hints or "000905" in hints:
@@ -384,6 +396,11 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
         entry_model = str(exec_blk.get("entry_model", "")).strip().lower()
         exec_timing = _ENTRY_MODEL_MAP.get(entry_model, "t_close_to_t1_vwap")
 
+    # Signal semantics (auto / target_portfolio / entry_cohort)
+    signal_semantics = str(
+        raw.get("signal_semantics") or sig_def.get("signal_semantics") or "auto"
+    ).strip().lower()
+
     # Risk budget caps
     max_port = _safe_weight(
         raw.get("max_portfolio_weight", rb.get("max_portfolio_weight")),
@@ -443,6 +460,7 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
         ),
         style_groups=tuple(str(x) for x in (raw.get("style_groups") or [])),
         approved_horizons=tuple(str(x) for x in (raw.get("approved_horizons") or ["5D", "20D"])),
+        signal_semantics=signal_semantics,
         raw=raw,
     )
 

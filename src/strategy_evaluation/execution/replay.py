@@ -1,4 +1,4 @@
-"""True-PIT daily portfolio replay with A-share limit-up/down, suspension lock-in, ADV20, and 50w/100w sizing."""
+"""True-PIT daily portfolio replay with A-share limit-up/down, suspension lock-in, risk caps, ADV20 & 50w/100w sizing."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ class ReplayConfig:
     min_adv20_cny: float = 30_000_000.0
     hold_days: int = 1
     carry_forward_weights: bool = False
+    enforce_risk_caps: bool = True
     benchmark_returns: pd.Series | None = field(default=None, compare=False, repr=False)
     benchmark_name: str = "EW_FullA"
 
@@ -66,6 +67,12 @@ class ReplayResult:
     blocked_buy_events: int = 0
     locked_sell_events: int = 0
     benchmark_name: str = "EW_FullA"
+    active_days: int = 0
+    total_days: int = 0
+    avg_gross_exposure: float = 0.0
+    blocked_buy_rate: float = 0.0
+    locked_sell_rate: float = 0.0
+    avg_net_return_per_trade_2x: float = 0.0
 
 
 def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
@@ -194,7 +201,6 @@ def _expand_periodic_weights(
     raw_arr = w_raw.to_numpy(dtype=float, copy=False)
 
     if carry_forward and hold_days <= 1:
-        # Pure forward-fill from each rebalance date until the next rebalance date
         out = np.zeros_like(raw_arr)
         cur = np.zeros(n_syms, dtype=float)
         for t in range(n_days):
@@ -203,7 +209,6 @@ def _expand_periodic_weights(
             out[t] = cur
         return pd.DataFrame(out, index=w_raw.index, columns=w_raw.columns)
 
-    # Rolling hold_days window across active rebalance tranches
     accum = np.zeros_like(raw_arr)
     active_tranches = np.zeros(n_days, dtype=float)
     sig_indices = np.flatnonzero(sig_mask)
@@ -218,19 +223,60 @@ def _expand_periodic_weights(
     return pd.DataFrame(accum, index=w_raw.index, columns=w_raw.columns)
 
 
+def _enforce_daily_risk_caps(
+    w_mat: pd.DataFrame,
+    *,
+    max_single_stock_weight: float,
+    max_industry_weight: float,
+    ind_map: dict[str, str],
+) -> pd.DataFrame:
+    """Enforce single-stock and industry weight caps directly on daily target weights.
+
+    Excess weight above caps is clipped to cash rather than silently ignored during daily replay,
+    so concentrated bets cannot inflate backtested CAGR/Sharpe beyond declared risk caps.
+    """
+    if w_mat.empty:
+        return w_mat
+    arr = w_mat.to_numpy(dtype=float, copy=True)
+    changed = False
+
+    if max_single_stock_weight > 0.0 and np.any(arr > max_single_stock_weight + 1e-12):
+        np.minimum(arr, max_single_stock_weight, out=arr)
+        changed = True
+
+    if max_industry_weight > 0.0 and max_industry_weight < 1.0 and ind_map:
+        ind_to_cols: dict[str, list[int]] = {}
+        for j, sym in enumerate(w_mat.columns):
+            ind = ind_map.get(str(sym), "UNKNOWN")
+            if ind and ind != "UNKNOWN":
+                ind_to_cols.setdefault(ind, []).append(j)
+        for col_idx in ind_to_cols.values():
+            if len(col_idx) <= 1 and max_single_stock_weight <= max_industry_weight:
+                continue
+            ind_sum = arr[:, col_idx].sum(axis=1)
+            over = ind_sum > max_industry_weight + 1e-12
+            if np.any(over):
+                scale = max_industry_weight / ind_sum[over]
+                arr[np.ix_(over, col_idx)] *= scale[:, None]
+                changed = True
+
+    if not changed:
+        return w_mat
+    return pd.DataFrame(arr, index=w_mat.index, columns=w_mat.columns)
+
+
 def _apply_a_share_execution_locks(
     desired_held: pd.DataFrame,
     suspended: pd.DataFrame | None,
     limit_up: pd.DataFrame | None,
     limit_down: pd.DataFrame | None,
-) -> tuple[pd.DataFrame, int, int]:
+) -> tuple[pd.DataFrame, int, int, int, int]:
     """Enforce A-share limit-up buy blocks and suspension/limit-down sell lock-ins.
 
-    When locked sells overlap new buys and push gross > 1.0, preserve locked positions
-    intact and scale down ONLY tradable (unlocked) positions to fit remaining budget.
+    Returns (actual_held_w, blocked_buys, locked_sells, total_buy_attempts, total_sell_attempts).
     """
     if suspended is None and limit_up is None and limit_down is None:
-        return desired_held, 0, 0
+        return desired_held, 0, 0, 0, 0
 
     arr = desired_held.to_numpy(dtype=float, copy=True)
     n_days, n_syms = arr.shape
@@ -241,16 +287,20 @@ def _apply_a_share_execution_locks(
     actual = np.zeros_like(arr)
     blocked_buys = 0
     locked_sells = 0
+    total_buy_attempts = 0
+    total_sell_attempts = 0
     for t in range(n_days):
         prev = actual[t - 1] if t > 0 else np.zeros(n_syms, dtype=float)
         tgt = arr[t]
-        buy_blocked = (tgt > prev + 1e-12) & (susp[t] | lup[t])
-        sell_locked = (tgt < prev - 1e-12) & (susp[t] | ldn[t])
+        buy_attempt = tgt > prev + 1e-12
+        sell_attempt = tgt < prev - 1e-12
+        total_buy_attempts += int(buy_attempt.sum())
+        total_sell_attempts += int(sell_attempt.sum())
+        buy_blocked = buy_attempt & (susp[t] | lup[t])
+        sell_locked = sell_attempt & (susp[t] | ldn[t])
         blocked_buys += int(buy_blocked.sum())
         locked_sells += int(sell_locked.sum())
         cur = np.where(buy_blocked | sell_locked, prev, tgt)
-        # Never exceed 1.0 gross exposure if locked sells overlap new buys:
-        # keep sell_locked positions intact and scale down ONLY unlocked positions.
         gross = float(cur.sum())
         if gross > 1.0 + 1e-9:
             locked_sum = float(cur[sell_locked].sum())
@@ -263,7 +313,13 @@ def _apply_a_share_execution_locks(
                 cur = cur / gross
         actual[t] = cur
 
-    return pd.DataFrame(actual, index=desired_held.index, columns=desired_held.columns), blocked_buys, locked_sells
+    return (
+        pd.DataFrame(actual, index=desired_held.index, columns=desired_held.columns),
+        blocked_buys,
+        locked_sells,
+        total_buy_attempts,
+        total_sell_attempts,
+    )
 
 
 def run_strategy_replay(
@@ -271,7 +327,7 @@ def run_strategy_replay(
     market_data: pd.DataFrame | PreparedMarketPanel,
     config: ReplayConfig | None = None,
 ) -> ReplayResult:
-    """Replay target weights over PIT market_data with realistic A-share friction, locks & lot sizing."""
+    """Replay target weights over PIT market_data with realistic A-share friction, risk caps, locks & lot sizing."""
     cfg = config or ReplayConfig()
     panel = (
         market_data
@@ -302,9 +358,18 @@ def run_strategy_replay(
         carry_forward=bool(cfg.carry_forward_weights),
     )
 
+    # Enforce declared single-stock and industry caps directly in daily replay
+    if cfg.enforce_risk_caps:
+        w_mat = _enforce_daily_risk_caps(
+            w_mat,
+            max_single_stock_weight=float(cfg.max_single_stock_weight),
+            max_industry_weight=float(cfg.max_industry_weight),
+            ind_map=panel.ind_map,
+        )
+
     # T-date signal executes on T+1 (entry_shift = 1), subject to A-share locks
     desired_held = w_mat.shift(1).fillna(0.0)
-    held_w, blocked_buys, locked_sells = _apply_a_share_execution_locks(
+    held_w, blocked_buys, locked_sells, total_buy_att, total_sell_att = _apply_a_share_execution_locks(
         desired_held, susp_mat, lup_mat, ldn_mat
     )
 
@@ -324,7 +389,8 @@ def run_strategy_replay(
     gross_vwap = (prev_w * ret_vwap).sum(axis=1)
     gross_open = (prev_w * ret_open).sum(axis=1)
 
-    active_mask = held_w.sum(axis=1) > 0.0
+    daily_gross = held_w.sum(axis=1)
+    active_mask = daily_gross > 1e-6
     if active_mask.any():
         first_active = active_mask[active_mask].index[0]
         sl = slice(first_active, None)
@@ -348,6 +414,17 @@ def run_strategy_replay(
     ex_1x = r_1x - bench
     ex_2x = r_2x - bench
     ann_to_1way = float(one_way_to.loc[sl].mean() * 252.0) if len(r_1x) > 0 else 0.0
+
+    # Activity, lock-rate & per-trade 2x friction survival stats
+    total_days = int(len(r_1x))
+    active_days = int((daily_gross.loc[sl] > 1e-6).sum())
+    avg_gross_exp = float(daily_gross.loc[sl].mean()) if total_days > 0 else 0.0
+    blocked_buy_rate = (blocked_buys / total_buy_att) if total_buy_att > 0 else 0.0
+    locked_sell_rate = (locked_sells / total_sell_att) if total_sell_att > 0 else 0.0
+    total_one_way_to = float(one_way_to.loc[sl].sum())
+    avg_net_ret_per_trade_2x = (
+        float(ex_2x.sum() / total_one_way_to) if total_one_way_to > 1e-6 else float(ex_2x.sum())
+    )
 
     # ADV20 liquidity share audit if adv20 present
     illiquid_share = 0.0
@@ -435,4 +512,10 @@ def run_strategy_replay(
         blocked_buy_events=blocked_buys,
         locked_sell_events=locked_sells,
         benchmark_name=bench_name,
+        active_days=active_days,
+        total_days=total_days,
+        avg_gross_exposure=avg_gross_exp,
+        blocked_buy_rate=float(blocked_buy_rate),
+        locked_sell_rate=float(locked_sell_rate),
+        avg_net_return_per_trade_2x=float(avg_net_ret_per_trade_2x),
     )

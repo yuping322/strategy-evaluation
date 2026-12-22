@@ -25,6 +25,19 @@ _BENCHMARK_ALIASES: dict[str, str] = {
     "CSI1000": "000852.SH",
     "ZZ1000": "000852.SH",
     "000852.SH": "000852.SH",
+    "CSI800": "000906.SH",
+    "ZZ800": "000906.SH",
+    "000906.SH": "000906.SH",
+    "CSI1800": "CSI1800",
+    "ZZ1800": "CSI1800",
+}
+
+_COMPOSITE_BENCHMARKS: dict[str, tuple[tuple[str, float], ...]] = {
+    "000906.SH": (("000300.SH", 0.50), ("000905.SH", 0.50)),
+    "CSI800": (("000300.SH", 0.50), ("000905.SH", 0.50)),
+    "ZZ800": (("000300.SH", 0.50), ("000905.SH", 0.50)),
+    "CSI1800": (("000300.SH", 0.50), ("000905.SH", 0.30), ("000852.SH", 0.20)),
+    "ZZ1800": (("000300.SH", 0.50), ("000905.SH", 0.30), ("000852.SH", 0.20)),
 }
 
 
@@ -156,6 +169,17 @@ def load_qdata_table(
     return df.reset_index(drop=True)
 
 
+def _extract_single_index_returns(df: pd.DataFrame, norm_code: str) -> pd.Series | None:
+    sub = df[df["symbol"] == norm_code].sort_values("date").drop_duplicates(subset=["date"], keep="last")
+    if sub.empty:
+        return None
+    closes = pd.to_numeric(sub["close"], errors="coerce")
+    rets = closes.pct_change().fillna(0.0)
+    rets.index = pd.DatetimeIndex(sub["date"])
+    rets.name = norm_code
+    return rets
+
+
 def load_qdata_benchmark_returns(
     qdata_root: str | Path | None,
     benchmark_code: str,
@@ -165,9 +189,10 @@ def load_qdata_benchmark_returns(
     end_date: str | None = None,
     as_of: str | pd.Timestamp | None = None,
 ) -> pd.Series:
-    """Load daily close-to-close return series for a named A-share index (CSI300/CSI500/CSI1000)."""
+    """Load daily close-to-close return series for an A-share index (supports CSI300/500/1000 & composite CSI800/CSI1800)."""
+    raw_key = str(benchmark_code).strip().upper()
     norm_code = _BENCHMARK_ALIASES.get(
-        str(benchmark_code).strip().upper(),
+        raw_key,
         canonicalize_a_share_symbol(benchmark_code),
     )
     df = load_qdata_table(
@@ -179,14 +204,27 @@ def load_qdata_benchmark_returns(
     )
     if "symbol" not in df.columns or "date" not in df.columns or "close" not in df.columns:
         raise QDataLakeError(f"qdata {index_table!r} missing required columns ['date', 'symbol', 'close']")
-    sub = df[df["symbol"] == norm_code].sort_values("date").drop_duplicates(subset=["date"], keep="last")
-    if sub.empty:
-        raise QDataLakeError(f"Benchmark {benchmark_code!r} (normalized {norm_code!r}) not found in {index_table!r}")
-    closes = pd.to_numeric(sub["close"], errors="coerce")
-    rets = closes.pct_change().fillna(0.0)
-    rets.index = pd.DatetimeIndex(sub["date"])
-    rets.name = norm_code
-    return rets
+
+    direct = _extract_single_index_returns(df, norm_code)
+    if direct is not None:
+        return direct
+
+    composite_spec = _COMPOSITE_BENCHMARKS.get(norm_code) or _COMPOSITE_BENCHMARKS.get(raw_key)
+    if composite_spec is not None:
+        legs: list[tuple[pd.Series, float]] = []
+        for comp_code, comp_w in composite_spec:
+            s = _extract_single_index_returns(df, comp_code)
+            if s is not None and not s.empty:
+                legs.append((s, float(comp_w)))
+        if legs:
+            w_sum = sum(w for _, w in legs)
+            aligned = pd.concat([s for s, _ in legs], axis=1).sort_index().fillna(0.0)
+            weights = np.array([w / w_sum for _, w in legs], dtype=float)
+            comp_vals = aligned.to_numpy(dtype=float) @ weights
+            comp_series = pd.Series(comp_vals, index=aligned.index, name=norm_code)
+            return comp_series
+
+    raise QDataLakeError(f"Benchmark {benchmark_code!r} (normalized {norm_code!r}) not found in {index_table!r}")
 
 
 def load_qdata_market_panel(
