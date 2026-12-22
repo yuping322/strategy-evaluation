@@ -116,7 +116,7 @@ def factor_manifest() -> FactorManifest:
                     "route": "GATE_ONLY",
                     "direction": 1,
                     "best_horizon": 20,
-                    "gate6_pass": True,
+                    "gate6_pass": False,
                 },
             },
         }

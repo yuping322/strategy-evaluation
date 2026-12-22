@@ -21,7 +21,7 @@ ALLOWED_EXECUTION_TIMINGS = (
 )
 ALLOWED_REBALANCE_TYPES = ("periodic", "event")
 ALLOWED_SIGNAL_ORIGINS = ("factor", "non_factor")
-ALLOWED_FACTOR_USAGES = ("primary", "gate")
+ALLOWED_FACTOR_USAGES = ("primary", "gate", "overlay")
 MAX_PRESETS = 3
 
 _ENTRY_MODEL_MAP: dict[str, str] = {
@@ -38,7 +38,7 @@ _ENTRY_MODEL_MAP: dict[str, str] = {
 @dataclass(frozen=True)
 class FactorDependency:
     factor_id: str
-    usage: str = "primary"  # "primary" or "gate"
+    usage: str = "primary"  # "primary", "gate", or "overlay"
 
     def validate(self) -> list[str]:
         errs: list[str] = []
