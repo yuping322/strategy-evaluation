@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from strategy_evaluation.bridge.fpe_export import export_passports_for_fpe
 from strategy_evaluation.bundle.reference import load_reference_bundle
 from strategy_evaluation.contracts.card import load_strategy_card
 from strategy_evaluation.contracts.factor_manifest import load_factor_manifest
@@ -68,8 +69,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--output-dir", default="artifacts/strategy_eval")
     p_check.add_argument("--ledger-path", default="var/strategy_eval/trial_ledger.jsonl")
 
-    p_port = sub.add_parser("portfolio", help="Run multi-strategy netted portfolio evaluation.")
-    p_port.add_argument("--profile", required=True, help="Path to portfolio_profile.yaml.")
+    p_port = sub.add_parser("portfolio", help="Run offline multi-strategy netted portfolio admission audit.")
+    psrc_grp = p_port.add_mutually_exclusive_group(required=True)
+    psrc_grp.add_argument("--profile", help="Path to static portfolio_profile.yaml.")
+    psrc_grp.add_argument("--fpe-release", help="Path to FPE STRATEGY_BUDGET portfolio_release.json to audit.")
     p_port.add_argument("--passports-dir", required=True, help="Directory containing strategy passports.")
     pdata_grp = p_port.add_mutually_exclusive_group(required=True)
     pdata_grp.add_argument("--qdata-root", help="Path to Shared_Quant_Market_Data_FullA root directory.")
@@ -84,6 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_port.add_argument("--output-dir", default="artifacts/portfolio_eval")
     p_port.add_argument("--ledger-path", default="var/strategy_eval/trial_ledger.jsonl")
+
+    p_fpe = sub.add_parser("export-fpe", help="Export verified PASS passports to FPE input contracts.")
+    p_fpe.add_argument("--passports-dir", required=True, help="Directory containing strategy passports.")
+    p_fpe.add_argument("--output-dir", required=True, help="Output directory for FPE contract bundle.")
+    p_fpe.add_argument("--scenario-id", default="se_1x", help="Scenario ID for exported standalone PnL.")
+    p_fpe.add_argument("--approval-state", default="PAPER", choices=("SHADOW", "PAPER", "ACTIVE"))
+    p_fpe.add_argument("--fail-on-invalid", action="store_true")
 
     p_ver = sub.add_parser("verify-passport", help="Verify strategy or portfolio passport integrity.")
     p_ver.add_argument("--passport", required=True, help="Path to *_passport.json.")
@@ -142,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         bundle = load_reference_bundle(args.bundle_dir) if args.bundle_dir else None
         pp = evaluate_portfolio(
             profile_source=args.profile,
+            fpe_release_path=args.fpe_release,
             passports_dir=args.passports_dir,
             market_data=md,
             reference_bundle=bundle,
@@ -160,6 +171,26 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0 if pp.verdict == "PASS" else 2
+
+    if args.command == "export-fpe":
+        bundle_out = export_passports_for_fpe(
+            passports_dir=args.passports_dir,
+            output_dir=args.output_dir,
+            scenario_id=args.scenario_id,
+            approval_state=args.approval_state,
+            fail_on_invalid=args.fail_on_invalid,
+        )
+        print(
+            json.dumps(
+                {
+                    "output_dir": str(bundle_out.output_dir),
+                    "exported_strategies": list(bundle_out.exported_strategies),
+                    "skipped_strategies": bundle_out.skipped_strategies,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     if args.command == "verify-passport":
         res = (

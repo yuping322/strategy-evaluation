@@ -23,6 +23,8 @@ ALLOWED_REBALANCE_TYPES = ("periodic", "event")
 ALLOWED_SIGNAL_ORIGINS = ("factor", "non_factor")
 ALLOWED_FACTOR_USAGES = ("primary", "gate", "overlay")
 MAX_PRESETS = 3
+ALLOWED_QUALIFIED_FUNCTIONS = ("RETURN", "PROTECTION", "DIVERSIFICATION", "EXECUTION")
+ALLOWED_IMPLEMENTATION_FORMS = ("STANDALONE", "OVERLAY", "TIMING")
 
 _ENTRY_MODEL_MAP: dict[str, str] = {
     "next_open": "t_close_to_t1_open",
@@ -89,6 +91,11 @@ class StrategyCard:
     description: str = ""
     hold_days: int = 1
     benchmark: str = ""
+    qualified_functions: tuple[str, ...] = ("RETURN",)
+    implementation_form: str = "STANDALONE"
+    max_gross_capacity_cny: float | None = None
+    style_groups: tuple[str, ...] = ()
+    approved_horizons: tuple[str, ...] = ("5D", "20D")
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -135,6 +142,19 @@ class StrategyCard:
                 f"too many presets ({len(self.presets)} > {MAX_PRESETS}); "
                 "hard cap prevents preset inflation overfitting"
             )
+        bad_funcs = [f for f in self.qualified_functions if f not in ALLOWED_QUALIFIED_FUNCTIONS]
+        if not self.qualified_functions or bad_funcs:
+            errs.append(
+                f"invalid qualified_functions={self.qualified_functions!r}; "
+                f"allowed={ALLOWED_QUALIFIED_FUNCTIONS}"
+            )
+        if self.implementation_form not in ALLOWED_IMPLEMENTATION_FORMS:
+            errs.append(
+                f"invalid implementation_form={self.implementation_form!r}; "
+                f"allowed={ALLOWED_IMPLEMENTATION_FORMS}"
+            )
+        if self.max_gross_capacity_cny is not None and float(self.max_gross_capacity_cny) <= 0.0:
+            errs.append("max_gross_capacity_cny must be positive when provided")
         seen_names: set[str] = set()
         for preset in self.presets:
             if preset.name in seen_names:
@@ -414,6 +434,15 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
         description=description,
         hold_days=hold_days,
         benchmark=benchmark,
+        qualified_functions=tuple(str(x) for x in (raw.get("qualified_functions") or ["RETURN"])),
+        implementation_form=str(raw.get("implementation_form", "STANDALONE")),
+        max_gross_capacity_cny=(
+            float(raw["max_gross_capacity_cny"])
+            if raw.get("max_gross_capacity_cny") is not None
+            else None
+        ),
+        style_groups=tuple(str(x) for x in (raw.get("style_groups") or [])),
+        approved_horizons=tuple(str(x) for x in (raw.get("approved_horizons") or ["5D", "20D"])),
         raw=raw,
     )
 

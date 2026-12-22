@@ -1,4 +1,7 @@
-"""Multi-strategy portfolio optimization & netted verification runner (strategy-eval portfolio)."""
+"""Offline multi-strategy portfolio admission & netted stress audit runner (strategy-eval portfolio).
+
+Performs NO numerical portfolio optimization (online/nearline weight control plane belongs to FPE).
+Accepts either a static portfolio_profile YAML or an FPE portfolio_release.json for offline verification."""
 
 from __future__ import annotations
 
@@ -27,9 +30,52 @@ from strategy_evaluation.passport.schema import (
 )
 
 
+
+def load_fpe_release_as_profile(
+    release_path: str | Path,
+    *,
+    passports_dir: str | Path,
+    preset_selection: dict[str, str] | None = None,
+    overlay: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Convert an FPE STRATEGY_BUDGET portfolio_release.json into an offline audit profile."""
+    raw = json.loads(Path(release_path).read_text(encoding="utf-8"))
+    if raw.get("decision_level") and raw.get("decision_level") != "STRATEGY_BUDGET":
+        raise ValueError(
+            f"Unsupported FPE decision_level={raw.get('decision_level')!r}; "
+            "offline sleeve audit currently supports STRATEGY_BUDGET releases"
+        )
+    p_dir = Path(passports_dir)
+    sleeves: list[dict[str, Any]] = []
+    for row in raw.get("allocations") or []:
+        if not row.get("selected", True):
+            continue
+        alloc = float(row.get("allocation", 0.0))
+        if alloc <= 1e-9:
+            continue
+        sid = str(row["strategy_id"])
+        preset = (preset_selection or {}).get(sid)
+        if not preset:
+            pp_path = p_dir / f"{sid}_passport.json"
+            if pp_path.exists():
+                pp_raw = json.loads(pp_path.read_text(encoding="utf-8"))
+                approved = pp_raw.get("approved_presets") or []
+                preset = str(approved[0]) if approved else ""
+            else:
+                preset = ""
+        sleeves.append({"strategy_id": sid, "preset": preset, "weight": alloc})
+    return {
+        "portfolio_id": str(raw.get("portfolio_release_id") or raw.get("run_id") or "fpe_release_audit"),
+        "overlay": dict(overlay or {}),
+        "sleeves": sleeves,
+    }
+
+
 def evaluate_portfolio(
     *,
-    profile_source: str | Path | dict[str, Any],
+    profile_source: str | Path | dict[str, Any] | None = None,
+    fpe_release_path: str | Path | None = None,
+    preset_selection: dict[str, str] | None = None,
     passports_dir: str | Path,
     market_data: pd.DataFrame,
     reference_bundle: ReferenceBundle | None = None,
@@ -39,10 +85,18 @@ def evaluate_portfolio(
     passport_ttl_days: int = 90,
 ) -> PortfolioPassport:
     """Verify approved presets, run cross-strategy netting & issue PortfolioPassport + locked profile."""
-    if isinstance(profile_source, (str, Path)):
+    if fpe_release_path is not None:
+        profile = load_fpe_release_as_profile(
+            fpe_release_path,
+            passports_dir=passports_dir,
+            preset_selection=preset_selection,
+        )
+    elif isinstance(profile_source, (str, Path)):
         profile = yaml.safe_load(Path(profile_source).read_text(encoding="utf-8")) or {}
-    else:
+    elif isinstance(profile_source, dict):
         profile = dict(profile_source)
+    else:
+        raise ValueError("evaluate_portfolio requires either profile_source or fpe_release_path")
 
     portfolio_id = str(profile.get("portfolio_id", "unnamed_portfolio"))
     overlay_cfg = profile.get("overlay") or {}

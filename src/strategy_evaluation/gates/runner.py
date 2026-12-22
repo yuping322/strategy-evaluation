@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -87,6 +88,8 @@ def evaluate_strategy(
     out_dir.mkdir(parents=True, exist_ok=True)
     weights_dir = out_dir / "weights"
     weights_dir.mkdir(parents=True, exist_ok=True)
+    returns_dir = out_dir / "returns"
+    returns_dir.mkdir(parents=True, exist_ok=True)
 
     ledger = TrialLedger(ledger_path)
     prior_trials = ledger.count_trials(scope="strategy", family_id=card.effective_family_id)
@@ -240,6 +243,8 @@ def evaluate_strategy(
 
         w_rel_path: str | None = None
         w_sha: str | None = None
+        r_rel_path: str | None = None
+        r_sha: str | None = None
         if p_passed:
             approved.append(preset.name)
             best_weight_range = g4.recommended_weight_range
@@ -247,6 +252,17 @@ def evaluate_strategy(
             norm_w.to_parquet(w_file, index=False)
             w_rel_path = str(w_file.relative_to(out_dir))
             w_sha = compute_weights_sha256(norm_w)
+            ret_df = pd.DataFrame(
+                {
+                    "date": replay.daily_returns_1x.index,
+                    "net_return_1x": replay.daily_returns_1x.to_numpy(dtype=float),
+                    "net_return_2x": replay.daily_returns_2x.reindex(replay.daily_returns_1x.index).to_numpy(dtype=float),
+                }
+            )
+            r_file = returns_dir / f"{card.strategy_id}__{preset.name}.parquet"
+            ret_df.to_parquet(r_file, index=False)
+            r_rel_path = str(r_file.relative_to(out_dir))
+            r_sha = hashlib.sha256(r_file.read_bytes()).hexdigest()
         else:
             rejected[preset.name] = p_reasons
 
@@ -267,8 +283,11 @@ def evaluate_strategy(
             delta_sharpe_full=g4.delta_sharpe_full,
             delta_mdd_full=g4.delta_mdd_full,
             delta_sharpe_fpe=g4.delta_sharpe_fpe,
+            delta_sharpe_recent=g4.delta_sharpe_fpe,
             reasons=tuple(p_reasons),
             soft_warnings=tuple(p_warnings),
+            returns_path=r_rel_path,
+            returns_sha256=r_sha,
         )
         preset_results[preset.name] = asdict(summary)
         ledger.record(
@@ -317,6 +336,13 @@ def evaluate_strategy(
         reasons=tuple(final_reasons),
         issued_at=now_dt.isoformat(),
         expires_at=exp_dt.isoformat(),
+        version=card.version,
+        max_portfolio_weight=card.max_portfolio_weight,
+        qualified_functions=card.qualified_functions,
+        implementation_form=card.implementation_form,
+        max_gross_capacity_cny=card.max_gross_capacity_cny,
+        style_groups=card.style_groups,
+        approved_horizons=card.approved_horizons,
     )
     passport.save(out_dir / f"{card.strategy_id}_passport.json")
     (out_dir / f"{card.strategy_id}_passport.md").write_text(

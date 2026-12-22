@@ -36,6 +36,9 @@ class PresetEvaluationSummary:
     delta_sharpe_fpe: float
     reasons: tuple[str, ...]
     soft_warnings: tuple[str, ...]
+    returns_path: str | None = None
+    returns_sha256: str | None = None
+    delta_sharpe_recent: float | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,13 @@ class StrategyPassport:
     reasons: tuple[str, ...]
     issued_at: str
     expires_at: str
+    version: str = "1.0.0"
+    max_portfolio_weight: float = 0.25
+    qualified_functions: tuple[str, ...] = ("RETURN",)
+    implementation_form: str = "STANDALONE"
+    max_gross_capacity_cny: float | None = None
+    style_groups: tuple[str, ...] = ()
+    approved_horizons: tuple[str, ...] = ("5D", "20D")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -92,6 +102,13 @@ class PortfolioPassport:
     reasons: tuple[str, ...]
     issued_at: str
     expires_at: str
+    version: str = "1.0.0"
+    max_portfolio_weight: float = 0.25
+    qualified_functions: tuple[str, ...] = ("RETURN",)
+    implementation_form: str = "STANDALONE"
+    max_gross_capacity_cny: float | None = None
+    style_groups: tuple[str, ...] = ()
+    approved_horizons: tuple[str, ...] = ("5D", "20D")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
