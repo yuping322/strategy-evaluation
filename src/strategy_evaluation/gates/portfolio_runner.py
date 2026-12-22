@@ -30,7 +30,6 @@ from strategy_evaluation.passport.schema import (
 )
 
 
-
 def load_fpe_release_as_profile(
     release_path: str | Path,
     *,
