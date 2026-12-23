@@ -7,7 +7,9 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_index, normalize_date_series
 from strategy_evaluation.contracts.protocol import normalize_signals_frame
+from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
 from strategy_evaluation.execution.sizing import size_target_portfolio
 
 
@@ -78,26 +80,30 @@ class ReplayResult:
 def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
     """Pre-pivot market_data once so batch replay across dozens of strategies runs 10x+ faster."""
     md = market_data.copy()
-    md["date"] = pd.to_datetime(md["date"])
-    md["symbol"] = md["symbol"].astype(str)
+    md["date"] = normalize_date_series(md["date"])
+    md["symbol"] = md["symbol"].map(canonicalize_a_share_symbol)
     if md.duplicated(subset=["date", "symbol"]).any():
         raise ValueError("market_data contains duplicate (date, symbol) rows")
 
     close_mat = md.pivot(index="date", columns="symbol", values="close").sort_index()
+    close_mat = close_mat.replace([np.inf, -np.inf], np.nan)
     close_mat = close_mat.where(close_mat > 0.0).ffill()
-    ret_close = close_mat.pct_change().fillna(0.0)
+    raw_ret_close = close_mat.pct_change(fill_method=None)
+    ret_close = raw_ret_close.fillna(0.0)
 
     if "open" in md.columns:
         open_mat = md.pivot(index="date", columns="symbol", values="open").reindex_like(close_mat)
+        open_mat = open_mat.replace([np.inf, -np.inf], np.nan)
         open_mat = open_mat.where(open_mat > 0.0).fillna(close_mat)
-        ret_open = open_mat.pct_change().fillna(0.0)
+        ret_open = open_mat.pct_change(fill_method=None).fillna(0.0)
     else:
         ret_open = ret_close
 
     if "vwap" in md.columns:
         vwap_mat = md.pivot(index="date", columns="symbol", values="vwap").reindex_like(close_mat)
+        vwap_mat = vwap_mat.replace([np.inf, -np.inf], np.nan)
         vwap_mat = vwap_mat.where(vwap_mat > 0.0).fillna(close_mat)
-        ret_vwap = vwap_mat.pct_change().fillna(0.0)
+        ret_vwap = vwap_mat.pct_change(fill_method=None).fillna(0.0)
     else:
         ret_vwap = ret_close
 
@@ -120,6 +126,7 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
     sizing_close_mat = (
         md.pivot(index="date", columns="symbol", values="raw_close")
         .reindex_like(close_mat)
+        .replace([np.inf, -np.inf], np.nan)
         .where(lambda x: x > 0.0)
         .ffill()
         if "raw_close" in md.columns
@@ -136,7 +143,7 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
             .to_dict()
         )
 
-    ew_benchmark = ret_close.mean(axis=1).fillna(0.0)
+    ew_benchmark = raw_ret_close.mean(axis=1).fillna(0.0)
     return PreparedMarketPanel(
         close_mat=close_mat,
         ret_close=ret_close,
@@ -152,31 +159,57 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
     )
 
 
+def _clean_finite_returns(rets: pd.Series) -> pd.Series:
+    return rets.replace([np.inf, -np.inf], np.nan).dropna()
+
+
 def _cagr(rets: pd.Series) -> float:
-    if len(rets) == 0:
+    r = _clean_finite_returns(rets)
+    if len(r) == 0:
         return 0.0
-    eq = float((1.0 + rets).prod())
-    years = max(len(rets) / 252.0, 1.0 / 252.0)
-    if eq <= 0.0:
+    if bool((1.0 + r <= 0.0).any()):
         return -1.0
-    return float(eq ** (1.0 / years) - 1.0)
+    log_eq = float(np.log1p(r.to_numpy(dtype=float)).sum())
+    years = max(len(r) / 252.0, 1.0 / 252.0)
+    if not np.isfinite(log_eq):
+        return -1.0
+    return float(np.expm1(np.clip(log_eq / years, -700.0, 50.0)))
 
 
 def _sharpe(rets: pd.Series) -> float:
-    if len(rets) < 2:
+    r = _clean_finite_returns(rets)
+    if len(r) < 2:
         return 0.0
-    std = float(rets.std(ddof=1))
-    if std <= 1e-12:
+    std = float(r.std(ddof=1))
+    if not np.isfinite(std) or std <= 1e-12:
         return 0.0
-    return float(rets.mean() / std * np.sqrt(252.0))
+    sr = float(r.mean() / std * np.sqrt(252.0))
+    return sr if np.isfinite(sr) else 0.0
+
+
+def _cum_return(rets: pd.Series) -> float:
+    r = _clean_finite_returns(rets)
+    if len(r) == 0:
+        return 0.0
+    if bool((1.0 + r <= 0.0).any()):
+        return -1.0
+    log_eq = float(np.log1p(r.to_numpy(dtype=float)).sum())
+    if not np.isfinite(log_eq):
+        return -1.0
+    return float(np.expm1(np.clip(log_eq, -700.0, 50.0)))
 
 
 def _max_dd(rets: pd.Series) -> float:
-    if len(rets) == 0:
+    r = _clean_finite_returns(rets)
+    if len(r) == 0:
         return 0.0
-    curve = (1.0 + rets).cumprod()
-    dd = curve / curve.cummax() - 1.0
-    return float(abs(dd.min()))
+    if bool((1.0 + r <= 0.0).any()):
+        return 1.0
+    log_curve = np.cumsum(np.log1p(r.to_numpy(dtype=float)))
+    peak = np.maximum.accumulate(log_curve)
+    # In log-space, drawdown = 1 - exp(log_curve - peak) in [0, 1], overflow-proof for any return scale
+    dd = -np.expm1(np.clip(log_curve - peak, -700.0, 0.0))
+    return float(min(1.0, max(0.0, float(np.max(dd)))))
 
 
 def _expand_periodic_weights(
@@ -200,7 +233,7 @@ def _expand_periodic_weights(
     n_days, n_syms = w_raw.shape
     raw_arr = w_raw.to_numpy(dtype=float, copy=False)
 
-    if carry_forward and hold_days <= 1:
+    if carry_forward:
         out = np.zeros_like(raw_arr)
         cur = np.zeros(n_syms, dtype=float)
         for t in range(n_days):
@@ -303,8 +336,9 @@ def _apply_a_share_execution_locks(
         cur = np.where(buy_blocked | sell_locked, prev, tgt)
         gross = float(cur.sum())
         if gross > 1.0 + 1e-9:
-            locked_sum = float(cur[sell_locked].sum())
-            free_mask = ~sell_locked
+            immovable = sell_locked | ((cur > 1e-12) & (susp[t] | ldn[t]))
+            locked_sum = float(cur[immovable].sum())
+            free_mask = ~immovable
             free_sum = float(cur[free_mask].sum())
             if locked_sum <= 1.0 + 1e-9 and free_sum > 1e-12:
                 budget_free = max(0.0, 1.0 - locked_sum)
@@ -343,7 +377,7 @@ def run_strategy_replay(
     ldn_mat = panel.ldn_mat
 
     w_df = normalize_signals_frame(weights_df)
-    w_df["date"] = pd.to_datetime(w_df["date"])
+    w_df["date"] = normalize_date_series(w_df["date"])
     w_df["symbol"] = w_df["symbol"].astype(str)
     w_raw_mat = (
         w_df.pivot_table(index="date", columns="symbol", values="weight", aggfunc="sum")
@@ -404,7 +438,8 @@ def run_strategy_replay(
     # Dynamic benchmark selection (explicit benchmark_returns overrides EW_FullA fallback)
     if cfg.benchmark_returns is not None and len(cfg.benchmark_returns) > 0:
         b_ser = pd.Series(cfg.benchmark_returns).copy()
-        b_ser.index = pd.to_datetime(b_ser.index)
+        b_ser.index = normalize_date_index(b_ser.index)
+        b_ser = b_ser[~b_ser.index.duplicated(keep="last")]
         bench = b_ser.reindex(r_1x.index).fillna(0.0)
         bench_name = cfg.benchmark_name if cfg.benchmark_name != "EW_FullA" else (str(b_ser.name) if b_ser.name else "CustomBenchmark")
     else:
@@ -434,8 +469,23 @@ def run_strategy_replay(
         if tot_w > 0.0:
             illiquid_share = float((held_w.loc[sl] * illiq_mask.loc[sl]).sum().sum() / tot_w)
 
-    # Sample up to 12 evenly spaced rebalance dates for exact 50w / 100w lot-sizing audit
-    rebal_dates = w_mat.index[w_mat.sum(axis=1) > 0.0]
+    # Sample up to 12 evenly spaced rebalance dates for exact 50w / 100w lot-sizing audit.
+    # For overlapping multi-tranche cohorts (hold_days > 1, not carry_forward), size each raw
+    # rebalance tranche directly so tranche_divisor is not applied twice on averaged cohort weights.
+    if int(cfg.hold_days) > 1 and not bool(cfg.carry_forward_weights) and int(cfg.tranche_divisor) > 1:
+        sizing_src = (
+            _enforce_daily_risk_caps(
+                w_raw_mat,
+                max_single_stock_weight=float(cfg.max_single_stock_weight),
+                max_industry_weight=float(cfg.max_industry_weight),
+                ind_map=panel.ind_map,
+            )
+            if cfg.enforce_risk_caps
+            else w_raw_mat
+        )
+    else:
+        sizing_src = w_mat
+    rebal_dates = sizing_src.index[sizing_src.sum(axis=1) > 0.0]
     if len(rebal_dates) > 12:
         idx = np.linspace(0, len(rebal_dates) - 1, 12, dtype=int)
         sample_dates = rebal_dates[idx]
@@ -451,7 +501,7 @@ def run_strategy_replay(
     total_orders_50w = 0
 
     for dt in sample_dates:
-        row_w = w_mat.loc[dt]
+        row_w = sizing_src.loc[dt]
         tw = {sym: float(val) for sym, val in row_w[row_w > 0.0].items()}
         if not tw:
             continue

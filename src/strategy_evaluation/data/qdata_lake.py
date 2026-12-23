@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_series
+
 ENV_QDATA_ROOT = "QDATA_ROOT"
 LAKE_SUBDIRS = ("", "daily", "quarterly", "meta", "event", "macro")
 _YEAR_RE = re.compile(r"(19\d{2}|20\d{2})")
@@ -73,12 +75,7 @@ def _resolve_table_dir(qdata_root: Path, table_name: str) -> Path:
 
 
 def _normalize_date_col(series: pd.Series) -> pd.Series:
-    if pd.api.types.is_datetime64_any_dtype(series):
-        return pd.to_datetime(series)
-    s_str = series.astype(str).str.strip()
-    if len(s_str) > 0 and s_str.iloc[0].isdigit() and len(s_str.iloc[0]) == 8:
-        return pd.to_datetime(s_str, format="%Y%m%d", errors="coerce")
-    return pd.to_datetime(s_str, errors="coerce")
+    return normalize_date_series(series, coerce=True)
 
 
 def _prune_partition_files(
@@ -174,7 +171,18 @@ def _extract_single_index_returns(df: pd.DataFrame, norm_code: str) -> pd.Series
     if sub.empty:
         return None
     closes = pd.to_numeric(sub["close"], errors="coerce")
-    rets = closes.pct_change().fillna(0.0)
+    rets = closes.pct_change(fill_method=None)
+    if len(rets) > 0 and pd.isna(rets.iloc[0]):
+        if "pre_close" in sub.columns:
+            pre0 = pd.to_numeric(sub["pre_close"].iloc[0], errors="coerce")
+            c0 = closes.iloc[0]
+            if pd.notna(pre0) and pre0 > 0.0 and pd.notna(c0):
+                rets.iloc[0] = float(c0 / pre0 - 1.0)
+        elif "pct_chg" in sub.columns:
+            p0 = pd.to_numeric(sub["pct_chg"].iloc[0], errors="coerce")
+            if pd.notna(p0):
+                rets.iloc[0] = float(p0) / 100.0
+    rets = rets.fillna(0.0)
     rets.index = pd.DatetimeIndex(sub["date"])
     rets.name = norm_code
     return rets
@@ -262,6 +270,8 @@ def load_qdata_market_panel(
 
     daily = daily.sort_values(["symbol", "date"]).drop_duplicates(subset=["date", "symbol"], keep="last")
 
+    is_unadjusted = "adjust" not in daily.columns or (daily["adjust"].astype(str).str.lower() == "none").all()
+
     # Preserve unadjusted raw_close for exact A-share 100-share lot sizing
     if "raw_close" not in daily.columns:
         daily["raw_close"] = daily["close"].astype(float)
@@ -276,7 +286,7 @@ def load_qdata_market_panel(
             valid_ratio = (vol > 0.0) & (daily["raw_close"] > 0.0) & (amt > 0.0)
             if valid_ratio.any():
                 med_ratio = float(np.median(amt[valid_ratio] / (daily["raw_close"][valid_ratio] * vol[valid_ratio])))
-                if 0.02 < med_ratio < 0.50:
+                if is_unadjusted and 0.02 < med_ratio < 0.50:
                     # Tushare: amount in 1,000 CNY, volume in 100 shares -> ratio ~= 0.10
                     amount_cny = amt * 1000.0
                     shares_vol = vol * 100.0
@@ -284,7 +294,7 @@ def load_qdata_market_panel(
                     # Already normalized: amount in CNY, volume in shares -> ratio ~= 1.0
                     amount_cny = amt
                     shares_vol = vol
-                elif 50.0 <= med_ratio <= 200.0:
+                elif is_unadjusted and 50.0 <= med_ratio <= 200.0:
                     # amount in CNY, volume in 100-share lots -> ratio ~= 100.0
                     amount_cny = amt
                     shares_vol = vol * 100.0
@@ -328,11 +338,15 @@ def load_qdata_market_panel(
         )
         codes = daily["symbol"].str.split(".").str[0]
         limit_pct = pd.Series(0.10, index=daily.index, dtype=float)
-        limit_pct = limit_pct.mask(codes.str.startswith(("300", "301", "688", "689")), 0.20)
-        limit_pct = limit_pct.mask(
-            daily["symbol"].str.endswith(".BJ") | codes.str.startswith(("43", "83", "87", "92")),
-            0.30,
-        )
+        # STAR (688/689) always 20%; ChiNext (300/301) became 20% on 2020-08-24 (10% before)
+        is_star = codes.str.startswith(("688", "689"))
+        is_chinext_20 = codes.str.startswith(("300", "301")) & (daily["date"] >= pd.Timestamp("2020-08-24"))
+        limit_pct = limit_pct.mask(is_star | is_chinext_20, 0.20)
+        is_bse = daily["symbol"].str.endswith(".BJ") | codes.str.startswith(("43", "83", "87", "92"))
+        limit_pct = limit_pct.mask(is_bse, 0.30)
+        if "is_st" in daily.columns:
+            st_main = daily["is_st"].eq(True) & (~is_star) & (~is_chinext_20) & (~is_bse)
+            limit_pct = limit_pct.mask(st_main, 0.05)
         one_line = (daily["high"] > 0.0) & ((daily["high"] - daily["low"]).abs() <= 1e-6)
         valid_pre = pre.notna() & (pre > 0.0)
         if "is_limit_up" not in daily.columns:
@@ -341,7 +355,6 @@ def load_qdata_market_panel(
             daily["is_limit_down"] = valid_pre & one_line & (daily["close"] <= pre * (1.0 - limit_pct + 0.005))
 
     # Apply backward adj_factor ONLY when stock_daily is unadjusted (never double-adjust!)
-    is_unadjusted = "adjust" not in daily.columns or (daily["adjust"].astype(str).str.lower() == "none").all()
     if adj_table and is_unadjusted:
         try:
             adj = load_qdata_table(
@@ -355,6 +368,8 @@ def load_qdata_market_panel(
                 adj = adj[["date", "symbol", "adj_factor"]].drop_duplicates(
                     subset=["date", "symbol"], keep="last"
                 )
+                if "adj_factor" in daily.columns:
+                    daily = daily.drop(columns=["adj_factor"])
                 daily = daily.merge(adj, on=["date", "symbol"], how="left")
                 daily["adj_factor"] = (
                     daily.groupby("symbol", sort=False)["adj_factor"].ffill().bfill().fillna(1.0)

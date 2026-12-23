@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import warnings
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,11 +33,26 @@ class TrialLedger:
         if not self.path.exists():
             return []
         out: list[TrialRecord] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
+        for lineno, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), start=1):
             line = line.strip()
             if not line:
                 continue
-            raw = json.loads(line)
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError:
+                warnings.warn(
+                    f"Skipping malformed JSONL line {lineno} in {self.path}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
+            if not isinstance(raw, dict):
+                warnings.warn(
+                    f"Skipping non-object JSONL line {lineno} in {self.path}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
             if scope is not None and raw.get("scope") != scope:
                 continue
             if family_id is not None and raw.get("family_id") != family_id:
@@ -76,9 +93,9 @@ class TrialLedger:
             subject_id=subject_id,
             preset_or_profile=preset_or_profile,
             verdict=verdict,
-            sharpe=float(sharpe),
+            sharpe=float(sharpe) if (not isinstance(sharpe, bool) and math.isfinite(float(sharpe))) else 0.0,
             meta=dict(meta or {}),
         )
         with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
+            fh.write(json.dumps(asdict(rec), ensure_ascii=False, default=str) + "\n")
         return rec

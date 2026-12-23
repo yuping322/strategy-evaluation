@@ -11,6 +11,8 @@ from typing import Any
 
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_index
+
 DEFAULT_BUNDLE_TTL_DAYS = 30
 ENV_BUNDLE_DIR = "STRATEGY_EVAL_BUNDLE_DIR"
 
@@ -46,12 +48,10 @@ def _read_table(base_dir: Path, stem: str) -> pd.DataFrame:
             f"Missing {stem}.parquet (or .csv) in reference bundle directory: {base_dir}"
         )
     if "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.set_index("date").sort_index()
-    else:
-        df.index = pd.to_datetime(df.index)
-        df = df.sort_index()
-    return df
+        df = df.set_index("date")
+    df.index = normalize_date_index(df.index)
+    df = df.sort_index()
+    return df[~df.index.duplicated(keep="last")]
 
 
 def load_reference_bundle(
@@ -74,10 +74,16 @@ def load_reference_bundle(
     if not meta_path.exists():
         raise BundleMissingError(f"Missing bundle_meta.json in {path}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"bundle_meta.json root must be a JSON object, got {type(meta).__name__}")
 
     feeds_path = path / "production_feeds_catalog.json"
     if feeds_path.exists():
         feeds_raw = json.loads(feeds_path.read_text(encoding="utf-8"))
+        if not isinstance(feeds_raw, dict):
+            raise ValueError(
+                f"production_feeds_catalog.json root must be a JSON object, got {type(feeds_raw).__name__}"
+            )
         feeds = frozenset(str(x) for x in (feeds_raw.get("feeds") or []))
     else:
         feeds = frozenset(str(x) for x in (meta.get("production_feeds") or []))

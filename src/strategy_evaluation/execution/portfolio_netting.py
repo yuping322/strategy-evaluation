@@ -6,6 +6,12 @@ from dataclasses import dataclass
 
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_series
+from strategy_evaluation.contracts.protocol import normalize_signals_frame
+from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
+
+ALLOWED_OVERLAP_POLICIES = ("weighted_sum", "max_cap")
+
 
 @dataclass(frozen=True)
 class PortfolioSleeveInput:
@@ -50,13 +56,17 @@ def combine_sleeve_weights(
     ov = overlay or PortfolioOverlay()
     if not sleeves:
         raise ValueError("combine_sleeve_weights requires at least one sleeve")
+    if ov.overlap_policy not in ALLOWED_OVERLAP_POLICIES:
+        raise ValueError(
+            f"Invalid overlap_policy={ov.overlap_policy!r}; allowed={ALLOWED_OVERLAP_POLICIES}"
+        )
 
     wide_sleeves: list[tuple[float, pd.DataFrame]] = []
     all_dates: set[pd.Timestamp] = set()
     all_syms: set[str] = set()
     for sl in sleeves:
-        df = sl.weights_df.copy()
-        df["date"] = pd.to_datetime(df["date"])
+        df = normalize_signals_frame(sl.weights_df)
+        df["date"] = normalize_date_series(df["date"])
         df["symbol"] = df["symbol"].astype(str)
         w = df.pivot_table(index="date", columns="symbol", values="weight", aggfunc="sum").fillna(0.0)
         wide_sleeves.append((float(sl.weight), w))
@@ -82,23 +92,28 @@ def combine_sleeve_weights(
     # Enforce portfolio-level single-stock cap
     combined = combined.clip(lower=0.0, upper=ov.max_single_stock_weight)
 
-    # Enforce portfolio-level industry cap
-    max_ind_obs = 0.0
-    if industries and ov.max_industry_weight < 1.0:
-        sym_to_ind = {s: industries.get(s, "UNKNOWN") for s in cols}
-        ind_groups: dict[str, list[str]] = {}
-        for s, ind in sym_to_ind.items():
-            ind_groups.setdefault(ind, []).append(s)
-        for ind, syms in ind_groups.items():
-            ind_sum = combined[syms].sum(axis=1)
-            scale = (ov.max_industry_weight / ind_sum.replace(0.0, float("nan"))).clip(upper=1.0).fillna(1.0)
-            combined[syms] = combined[syms].mul(scale, axis=0)
-            max_ind_obs = max(max_ind_obs, float(combined[syms].sum(axis=1).max()))
+    # Enforce portfolio-level industry cap (excluding synthetic UNKNOWN bucket)
+    ind_groups: dict[str, list[str]] = {}
+    if industries:
+        for s in cols:
+            ind = industries.get(s, "UNKNOWN")
+            if ind and ind != "UNKNOWN":
+                ind_groups.setdefault(ind, []).append(s)
+        if ov.max_industry_weight < 1.0:
+            for syms in ind_groups.values():
+                ind_sum = combined[syms].sum(axis=1)
+                scale = (ov.max_industry_weight / ind_sum.replace(0.0, float("nan"))).clip(upper=1.0).fillna(1.0)
+                combined[syms] = combined[syms].mul(scale, axis=0)
 
     # Enforce strict no-leverage gross exposure <= 1.0 (protects max_cap policy)
     row_sum = combined.sum(axis=1)
     gross_scale = (1.0 / row_sum.replace(0.0, float("nan"))).clip(upper=1.0).fillna(1.0)
     combined = combined.mul(gross_scale, axis=0)
+
+    max_ind_obs = 0.0
+    if ind_groups and not combined.empty:
+        for syms in ind_groups.values():
+            max_ind_obs = max(max_ind_obs, float(combined[syms].sum(axis=1).max()))
 
     netted_to = _ann_turnover_from_wide(combined)
     savings = (unnetted_to - netted_to) / unnetted_to if unnetted_to > 1e-12 else 0.0
@@ -107,8 +122,9 @@ def combine_sleeve_weights(
 
     # Optional idle cash sweep
     if ov.cash_sweep_symbol:
+        sweep_sym = canonicalize_a_share_symbol(ov.cash_sweep_symbol)
         idle = (1.0 - combined.sum(axis=1)).clip(lower=0.0)
-        combined[ov.cash_sweep_symbol] = combined.get(ov.cash_sweep_symbol, 0.0) + idle
+        combined[sweep_sym] = combined.get(sweep_sym, 0.0) + idle
 
     stacked = combined.stack().reset_index()
     stacked.columns = ["date", "symbol", "weight"]

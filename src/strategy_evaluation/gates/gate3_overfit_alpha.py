@@ -9,7 +9,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import kurtosis, norm, skew
 
-from strategy_evaluation.execution.replay import ReplayResult
+from strategy_evaluation._normalize import normalize_date_index
+from strategy_evaluation.execution.replay import ReplayResult, _cum_return, _max_dd
 
 CRISIS_WINDOWS: dict[str, tuple[str, str]] = {
     "2018_bear": ("2018-01-01", "2018-12-31"),
@@ -38,11 +39,17 @@ class Gate3Result:
 def _newey_west_alpha(
     excess_ret: pd.Series, factors_5f: pd.DataFrame | None, max_lag: int = 5
 ) -> tuple[float, float]:
-    y = excess_ret.dropna()
+    y = excess_ret.replace([np.inf, -np.inf], np.nan).dropna()
     if len(y) < 30:
         return 0.0, 0.0
     if factors_5f is not None and not factors_5f.empty:
-        aligned = pd.concat([y.rename("y"), factors_5f], axis=1, join="inner").dropna()
+        f_num = factors_5f.select_dtypes(include=[np.number]).replace([np.inf, -np.inf], np.nan).copy()
+        f_num.index = normalize_date_index(f_num.index)
+        f_num = f_num[~f_num.index.duplicated(keep="last")]
+        y = y.copy()
+        y.index = normalize_date_index(y.index)
+        y = y[~y.index.duplicated(keep="last")]
+        aligned = pd.concat([y.rename("y"), f_num], axis=1, join="inner").dropna() if not f_num.empty else pd.DataFrame()
         if len(aligned) >= 30:
             yv = aligned["y"].to_numpy(dtype=float)
             xv = aligned.drop(columns=["y"]).to_numpy(dtype=float)
@@ -72,7 +79,7 @@ def _newey_west_alpha(
 
 def _cscv_pbo_proxy(excess_ret: pd.Series, n_blocks: int = 8) -> float:
     """Combinatorially Symmetric Cross-Validation (C(S, S/2) = 70 splits) OOS failure probability."""
-    r = excess_ret.dropna().to_numpy(dtype=float)
+    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
     if len(r) < n_blocks * 5:
         return 1.0
     blocks = [b for b in np.array_split(r, n_blocks) if len(b) > 2]
@@ -114,7 +121,7 @@ def _effective_sample_size_nw(r: np.ndarray, max_lag: int = 5) -> float:
 
 def _deflated_sharpe_blp(rets: pd.Series, n_trials: int) -> float:
     """Bailey & Lopez de Prado (2014) DSR with skewness, kurtosis, and NW n_eff."""
-    r = rets.dropna().to_numpy(dtype=float)
+    r = rets.replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
     if len(r) < 20:
         return 0.0
     std = float(r.std(ddof=1))
@@ -141,7 +148,7 @@ def _deflated_sharpe_blp(rets: pd.Series, n_trials: int) -> float:
 
 def _block_placebo_pvalue(excess_ret: pd.Series, n_perm: int = 200, block_size: int = 10) -> float:
     """Deterministic sign-flipping block permutation placebo test (seed=0)."""
-    r = excess_ret.dropna().to_numpy(dtype=float)
+    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
     n = len(r)
     if n < 30:
         return 1.0
@@ -163,29 +170,32 @@ def _crisis_slice_mdds(rets: pd.Series) -> dict[str, float]:
     out: dict[str, float] = {}
     if rets.empty:
         return out
+    ordered = rets.sort_index()
     for label, (start, end) in CRISIS_WINDOWS.items():
-        sl = rets.loc[start:end]
+        sl = ordered.loc[start:end]
         if len(sl) >= 10:
-            eq = (1.0 + sl).cumprod()
-            out[label] = float(abs((eq / eq.cummax() - 1.0).min()))
+            out[label] = _max_dd(sl)
     return out
 
 
 def _exclude_best_year_excess(excess_ret: pd.Series) -> tuple[float, int]:
-    r = excess_ret.dropna()
+    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna()
     if r.empty:
         return 0.0, 0
-    yearly = r.groupby(r.index.year).apply(lambda s: float((1.0 + s).prod() - 1.0))
+    if not isinstance(r.index, pd.DatetimeIndex):
+        r = r.copy()
+        r.index = normalize_date_index(r.index)
+    yearly = r.groupby(r.index.year).apply(_cum_return)
     n_years = int(len(yearly))
     if n_years <= 1:
-        return float((1.0 + r).prod() - 1.0), n_years
+        return _cum_return(r), n_years
     best_yr = yearly.idxmax()
     kept = r[r.index.year != best_yr]
-    return float((1.0 + kept).prod() - 1.0), n_years
+    return _cum_return(kept), n_years
 
 
 def _rolling_decay_status(excess_ret: pd.Series) -> str:
-    r = excess_ret.dropna()
+    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna()
     if len(r) < 120:
         return "HEALTHY"
     tail = r.iloc[-60:]
@@ -237,7 +247,7 @@ def run_gate3(
     # Horizon-calibrated statistical significance hard gates:
     # Full >=3 calendar years enforces strict 95% (t>=1.96, p<=0.05);
     # Shorter 1-2Y windows still enforce hard 90% floor (t>=1.28, p<=0.15) + short-window warning.
-    is_full_horizon = n_years >= 3
+    is_full_horizon = (n_years >= 3) and (valid_days >= 500)
     if is_full_horizon:
         if ex_best_yr <= 0.0:
             reasons.append(f"EX_BEST_YEAR_NEGATIVE: cum_excess={ex_best_yr:.4f} <= 0")
@@ -246,8 +256,8 @@ def run_gate3(
         if placebo_p > max_placebo_p_full:
             reasons.append(f"PLACEBO_PVALUE_FAIL: placebo_p={placebo_p:.3f} > {max_placebo_p_full:.2f}")
     else:
-        warnings.append(f"WARN:SHORT_HISTORY_WINDOW (calendar_years={n_years} < 3)")
-        if n_years == 2:
+        warnings.append(f"WARN:SHORT_HISTORY_WINDOW (calendar_years={n_years}, valid_days={valid_days})")
+        if n_years >= 2:
             if ex_best_yr <= -0.15:
                 reasons.append(f"EX_BEST_YEAR_SEVERE_NEGATIVE: cum_excess={ex_best_yr:.4f} <= -0.15")
             elif ex_best_yr <= 0.0:

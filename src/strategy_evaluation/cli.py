@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_series
 from strategy_evaluation.bridge.fpe_export import export_passports_for_fpe
 from strategy_evaluation.bundle.reference import load_reference_bundle
 from strategy_evaluation.contracts.card import load_strategy_card
@@ -43,7 +44,18 @@ def _load_market_data_from_args(args: argparse.Namespace) -> pd.DataFrame:
             end_date=getattr(args, "end_date", None),
         )
     if getattr(args, "market_data", None):
-        return _read_frame(args.market_data)
+        df = _read_frame(args.market_data)
+        start_d = getattr(args, "start_date", None)
+        end_d = getattr(args, "end_date", None)
+        if (start_d or end_d) and "date" in df.columns:
+            dt = normalize_date_series(df["date"])
+            if start_d:
+                df = df[dt >= pd.Timestamp(start_d)]
+                dt = normalize_date_series(df["date"])
+            if end_d:
+                df = df[dt <= pd.Timestamp(end_d)]
+            df = df.reset_index(drop=True)
+        return df
     raise ValueError("Must supply either --qdata-root (Shared_Quant_Market_Data_FullA) or --market-data")
 
 

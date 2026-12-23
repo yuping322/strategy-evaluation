@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_series
 from strategy_evaluation.bundle.reference import ReferenceBundle
 from strategy_evaluation.contracts.card import PresetSpec, StrategyCard
 from strategy_evaluation.contracts.factor_manifest import (
@@ -42,19 +43,23 @@ def _run_5cutoff_causality(
         return False, ["causality check received empty full_weights"]
 
     # Place 5 cutoffs strictly AFTER first active signal date so rolling warmup windows never false-fail
-    active_dates = sorted(pd.to_datetime(full_weights["date"]).unique())
-    if len(active_dates) < 10:
+    active_dates = sorted(normalize_date_series(full_weights["date"]).unique())
+    if len(active_dates) < 2:
         return True, []
-    cutoff_indices = np.linspace(
-        max(1, int(len(active_dates) * 0.20)),
-        int(len(active_dates) * 0.85),
-        5,
-        dtype=int,
-    )
+    if len(active_dates) < 10:
+        n_cut = min(5, len(active_dates) - 1)
+        cutoff_indices = np.linspace(0, len(active_dates) - 2, n_cut, dtype=int)
+    else:
+        cutoff_indices = np.linspace(
+            max(1, int(len(active_dates) * 0.20)),
+            int(len(active_dates) * 0.85),
+            5,
+            dtype=int,
+        )
     cutoffs = sorted({pd.Timestamp(active_dates[i]) for i in cutoff_indices})
 
     md = market_data.copy()
-    md["date"] = pd.to_datetime(md["date"])
+    md["date"] = normalize_date_series(md["date"])
 
     for cutoff in cutoffs:
         sliced_md = md[md["date"] <= cutoff].copy()
@@ -69,6 +74,10 @@ def _run_5cutoff_causality(
         trunc_w, errs = validate_target_weights_frame(trunc_raw)
         if errs:
             return False, [f"causality cutoff {cutoff.date()} invalid weights: {errs[0]}"]
+        if (trunc_w["date"] > cutoff).any():
+            return False, [
+                f"LOOKAHEAD_FUTURE_DATES: builder emitted dates > cutoff {cutoff.date()}"
+            ]
 
         lhs = full_weights[full_weights["date"] <= cutoff].reset_index(drop=True)
         rhs = trunc_w[trunc_w["date"] <= cutoff].reset_index(drop=True)
@@ -99,12 +108,8 @@ def run_gate1(
     norm_w, w_errs = validate_target_weights_frame(weights_df)
     reasons.extend(w_errs)
 
-    if not norm_w.empty:
-        daily_sum = norm_w.groupby("date")["weight"].sum()
-        if (daily_sum > 1.0 + 1e-6).any():
-            reasons.append("daily sum of target weights exceeds 1.0")
-        if (norm_w["weight"] > card.max_single_stock_weight + 1e-6).any():
-            warnings.append("raw weights exceed card.max_single_stock_weight (clipped in sizing)")
+    if not w_errs and not norm_w.empty and (norm_w["weight"] > card.max_single_stock_weight + 1e-6).any():
+        warnings.append("raw weights exceed card.max_single_stock_weight (clipped in sizing)")
 
     mf_res = validate_card_against_manifest(card, factor_manifest)
     if not mf_res.passed:
@@ -151,8 +156,11 @@ def run_gate1(
             else:
                 determinism_ok = True
 
-            causality_ok, c_errs = _run_5cutoff_causality(builder, market_data, card, preset, norm_w)
-            reasons.extend(c_errs)
+            if w_errs:
+                causality_ok = False
+            else:
+                causality_ok, c_errs = _run_5cutoff_causality(builder, market_data, card, preset, norm_w)
+                reasons.extend(c_errs)
 
     return Gate1Result(
         passed=len(reasons) == 0,

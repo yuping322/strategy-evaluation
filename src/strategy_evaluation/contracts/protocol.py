@@ -10,6 +10,7 @@ from typing import Any, Protocol
 import numpy as np
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_series
 from strategy_evaluation.contracts.card import StrategyCard
 from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
 
@@ -79,7 +80,9 @@ def normalize_signals_frame(df: pd.DataFrame) -> pd.DataFrame:
                 out["weight"] = out[alias]
                 break
     if "symbol" in out.columns and len(out) > 0:
-        out["symbol"] = out["symbol"].map(canonicalize_a_share_symbol)
+        out["symbol"] = out["symbol"].map(
+            lambda x: canonicalize_a_share_symbol(x) if pd.notna(x) and str(x).strip() != "" else x
+        )
     return out
 
 
@@ -95,7 +98,12 @@ def validate_target_weights_frame(df: pd.DataFrame) -> tuple[pd.DataFrame, list[
     if missing:
         errs.append(f"target weights frame missing required columns: {missing}")
         return out, errs
-    out["date"] = pd.to_datetime(out["date"])
+    raw_sym_null = out["symbol"].isna() | (out["symbol"].astype(str).str.strip() == "")
+    if raw_sym_null.any():
+        errs.append("target weights contain null/empty symbol values")
+    out["date"] = normalize_date_series(out["date"], coerce=True)
+    if out["date"].isna().any():
+        errs.append("target weights contain invalid/NaT date values")
     out["symbol"] = out["symbol"].astype(str)
     out["weight"] = pd.to_numeric(out["weight"], errors="coerce")
     if out["weight"].isna().any():
@@ -121,7 +129,7 @@ def compute_weights_sha256(df: pd.DataFrame) -> str:
     if df.empty:
         return hashlib.sha256(b"EMPTY").hexdigest()
     norm = normalize_signals_frame(df).loc[:, ["date", "symbol", "weight"]].copy()
-    norm["date"] = pd.to_datetime(norm["date"]).dt.strftime("%Y-%m-%d")
+    norm["date"] = normalize_date_series(norm["date"]).dt.strftime("%Y-%m-%d")
     norm["symbol"] = norm["symbol"].astype(str)
     norm["weight"] = norm["weight"].astype(float).round(8)
     norm = norm.sort_values(["date", "symbol"]).reset_index(drop=True)

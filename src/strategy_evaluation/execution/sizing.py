@@ -5,6 +5,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from strategy_evaluation._normalize import is_finite_number
+from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
+
 
 @dataclass(frozen=True)
 class BoardLotRule:
@@ -25,7 +28,7 @@ class SizingResult:
 
 def board_lot_rule(symbol: str) -> BoardLotRule:
     """Return A-share board lot rules: Mainboard 100/100, STAR 200/1, BSE 100/1."""
-    sym = str(symbol).strip().upper()
+    sym = canonicalize_a_share_symbol(symbol)
     code = sym.split(".")[0]
     if sym.endswith(".BJ") or code.startswith(("43", "83", "87", "92")):
         return BoardLotRule(board="BSE", min_shares=100, step_shares=1)
@@ -76,7 +79,7 @@ def apply_weight_caps(
     clipped = {
         sym: min(max(0.0, float(w)), max_single_stock_weight)
         for sym, w in target_weights.items()
-        if float(w) > 0.0
+        if is_finite_number(w) and float(w) > 0.0
     }
     if not industries or max_industry_weight >= 1.0:
         return clipped
@@ -84,12 +87,13 @@ def apply_weight_caps(
     ind_totals: dict[str, float] = {}
     for sym, w in clipped.items():
         ind = industries.get(sym, "UNKNOWN")
-        ind_totals[ind] = ind_totals.get(ind, 0.0) + w
+        if ind and ind != "UNKNOWN":
+            ind_totals[ind] = ind_totals.get(ind, 0.0) + w
 
     out: dict[str, float] = {}
     for sym, w in clipped.items():
         ind = industries.get(sym, "UNKNOWN")
-        tot = ind_totals.get(ind, 0.0)
+        tot = ind_totals.get(ind, 0.0) if (ind and ind != "UNKNOWN") else 0.0
         if tot > max_industry_weight and tot > 0.0:
             out[sym] = w * (max_industry_weight / tot)
         else:
@@ -112,7 +116,7 @@ def size_target_portfolio(
     min_commission: float = 5.0,
 ) -> SizingResult:
     """Convert target weights into exact A-share lots and fill diagnostics."""
-    if cash <= 0.0:
+    if not is_finite_number(cash) or float(cash) <= 0.0:
         return SizingResult({}, {}, 0.0, {}, 0.0, 0.0)
     td = max(1, int(tranche_divisor))
     capped = apply_weight_caps(

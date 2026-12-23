@@ -7,8 +7,10 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_index
 from strategy_evaluation.bundle.reference import BundleMissingError, ReferenceBundle
-from strategy_evaluation.execution.replay import ReplayResult
+from strategy_evaluation.execution.replay import ReplayResult, _sharpe
+from strategy_evaluation.execution.replay import _max_dd as _mdd
 
 ALLOWED_ORTHO_SCOPES = ("incremental", "standalone_new_track")
 
@@ -24,20 +26,6 @@ class Gate4Result:
     delta_mdd_full: float
     delta_sharpe_fpe: float
     recommended_weight_range: tuple[float, float]
-
-
-def _sharpe(s: pd.Series) -> float:
-    if len(s) < 2:
-        return 0.0
-    sd = float(s.std(ddof=1))
-    return float(s.mean() / sd * np.sqrt(252.0)) if sd > 1e-12 else 0.0
-
-
-def _mdd(s: pd.Series) -> float:
-    if len(s) == 0:
-        return 0.0
-    eq = (1.0 + s).cumprod()
-    return float(abs((eq / eq.cummax() - 1.0).min()))
 
 
 def run_gate4(
@@ -79,9 +67,31 @@ def run_gate4(
     if reference_bundle.is_stale:
         warnings.append(f"WARN:BUNDLE_STALE (age_days={reference_bundle.age_days} > 30)")
 
-    live_df = reference_bundle.live_engine_returns
-    cand = replay.daily_returns_1x.dropna()
-    aligned = pd.concat([cand.rename("__cand__"), live_df], axis=1, join="inner").dropna()
+    raw_live = reference_bundle.live_engine_returns
+    live_df = raw_live.select_dtypes(include=[np.number]) if (raw_live is not None and not raw_live.empty) else raw_live
+    if live_df is None or live_df.empty or len(live_df.columns) == 0:
+        reasons.append("ORTHO_EMPTY_LIVE_BUNDLE: live_engine_returns has no numeric engine columns")
+        return Gate4Result(
+            passed=False,
+            reasons=tuple(reasons),
+            soft_warnings=tuple(warnings),
+            orthogonality_scope="incremental",
+            max_corr=1.0,
+            delta_sharpe_full=0.0,
+            delta_mdd_full=0.0,
+            delta_sharpe_fpe=0.0,
+            recommended_weight_range=(0.0, 0.0),
+        )
+
+    cand = replay.daily_returns_1x.replace([np.inf, -np.inf], np.nan).dropna().copy()
+    cand.index = normalize_date_index(cand.index)
+    cand = cand[~cand.index.duplicated(keep="last")]
+    live_clean = live_df.replace([np.inf, -np.inf], np.nan).copy()
+    live_clean.index = normalize_date_index(live_clean.index)
+    live_clean = live_clean[~live_clean.index.duplicated(keep="last")]
+    joined = pd.concat([cand.rename("__cand__"), live_clean], axis=1, join="inner")
+    engine_cols = [c for c in joined.columns if c != "__cand__"]
+    aligned = joined.dropna(subset=["__cand__"]).dropna(how="all", subset=engine_cols)
     if len(aligned) < 20:
         reasons.append("ORTHO_INSUFFICIENT_OVERLAP: < 20 overlapping trading days with live bundle")
         return Gate4Result(
@@ -97,9 +107,14 @@ def run_gate4(
         )
 
     c_ser = aligned["__cand__"]
-    engine_cols = [c for c in aligned.columns if c != "__cand__"]
-    corrs = [float(c_ser.corr(aligned[c])) for c in engine_cols]
-    max_corr = max((x for x in corrs if np.isfinite(x)), default=0.0)
+    corrs: list[float] = []
+    for c in engine_cols:
+        pair = aligned[["__cand__", c]].dropna()
+        if len(pair) >= 20 and float(pair["__cand__"].std(ddof=1)) > 1e-12 and float(pair[c].std(ddof=1)) > 1e-12:
+            val = float(pair["__cand__"].corr(pair[c]))
+            if np.isfinite(val):
+                corrs.append(val)
+    max_corr = max(corrs, default=0.0)
 
     # Scan candidate weights 5%..40% blended with equal-weight live portfolio
     base_live = aligned[engine_cols].mean(axis=1)
@@ -115,8 +130,9 @@ def run_gate4(
         d_mdd = base_mdd - _mdd(blend)  # positive means drawdown reduced
         if d_sr > best_delta_sr:
             best_delta_sr = d_sr
-            best_delta_mdd = d_mdd
             best_w = w
+        if d_mdd > best_delta_mdd:
+            best_delta_mdd = d_mdd
 
     fpe_slice = aligned.iloc[-min(len(aligned), fpe_window_days) :]
     fpe_base = fpe_slice[engine_cols].mean(axis=1)

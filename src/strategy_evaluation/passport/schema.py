@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -39,6 +40,8 @@ class PresetEvaluationSummary:
     returns_path: str | None = None
     returns_sha256: str | None = None
     delta_sharpe_recent: float | None = None
+    replay_hold_days: int = 1
+    replay_carry_forward: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,7 +79,7 @@ class StrategyPassport:
     def save(self, path: str | Path) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        out.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False, default=str), encoding="utf-8")
         return out
 
 
@@ -116,7 +119,7 @@ class PortfolioPassport:
     def save(self, path: str | Path) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        out.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False, default=str), encoding="utf-8")
         return out
 
 
@@ -135,6 +138,19 @@ def _parse_iso(ts: str) -> datetime:
     return dt
 
 
+def _resolve_contained_path(base_dir: Path, raw_path: str) -> tuple[Path | None, str | None]:
+    p = Path(raw_path)
+    if p.is_absolute():
+        return p, None
+    base_res = base_dir.resolve()
+    resolved = (base_res / p).resolve()
+    try:
+        resolved.relative_to(base_res)
+    except ValueError:
+        return None, f"PATH_TRAVERSAL: relative path {raw_path!r} escapes passport directory"
+    return resolved, None
+
+
 def verify_strategy_passport(
     passport_path: str | Path,
     *,
@@ -142,7 +158,19 @@ def verify_strategy_passport(
     now: datetime | None = None,
 ) -> PassportVerificationResult:
     p = Path(passport_path)
-    raw = json.loads(p.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return PassportVerificationResult(
+            valid=False, schema_version="", verdict="INVALID", errors=(f"malformed passport JSON: {exc}",)
+        )
+    if not isinstance(raw, dict):
+        return PassportVerificationResult(
+            valid=False,
+            schema_version="",
+            verdict="INVALID",
+            errors=(f"passport JSON root must be an object, got {type(raw).__name__}",),
+        )
     errs: list[str] = []
     schema = str(raw.get("schema_version", ""))
     verdict = str(raw.get("verdict", ""))
@@ -152,15 +180,22 @@ def verify_strategy_passport(
         errs.append(f"passport verdict is {verdict!r} (must be 'PASS' for admission)")
     if raw.get("mode") != "entrypoint":
         errs.append(f"passport mode is {raw.get('mode')!r} (only 'entrypoint' may grant PASS)")
-    if not raw.get("approved_presets"):
+    approved_presets = raw.get("approved_presets")
+    if not isinstance(approved_presets, list) or not approved_presets:
         errs.append("passport has no approved_presets")
 
     ref_now = now or datetime.now(timezone.utc)
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     exp = raw.get("expires_at")
-    if exp and _parse_iso(str(exp)) < ref_now:
-        errs.append(f"passport expired at {exp}")
+    if not exp:
+        errs.append("passport missing required expires_at")
+    else:
+        try:
+            if _parse_iso(str(exp)) < ref_now:
+                errs.append(f"passport expired at {exp}")
+        except ValueError:
+            errs.append(f"passport has malformed expires_at={exp!r}")
 
     if verify_weights and not errs:
         preset_results = raw.get("preset_results") or {}
@@ -171,9 +206,10 @@ def verify_strategy_passport(
             if not w_path or not expected_sha:
                 errs.append(f"approved preset {preset!r} missing weights_path or weights_sha256")
                 continue
-            wp = Path(w_path)
-            if not wp.is_absolute():
-                wp = (p.parent / wp).resolve()
+            wp, wp_err = _resolve_contained_path(p.parent, str(w_path))
+            if wp_err is not None or wp is None:
+                errs.append(f"approved preset {preset!r}: {wp_err}")
+                continue
             if not wp.exists():
                 errs.append(f"approved preset {preset!r} weights file not found: {wp}")
                 continue
@@ -184,6 +220,24 @@ def verify_strategy_passport(
                     f"WEIGHTS_TAMPERED: preset {preset!r} sha256 mismatch "
                     f"(expected {expected_sha[:12]}, got {actual_sha[:12]})"
                 )
+            r_path = info.get("returns_path")
+            expected_r_sha = info.get("returns_sha256")
+            if r_path or expected_r_sha:
+                if not r_path or not expected_r_sha:
+                    errs.append(f"approved preset {preset!r} has incomplete returns_path/returns_sha256")
+                else:
+                    rp, rp_err = _resolve_contained_path(p.parent, str(r_path))
+                    if rp_err is not None or rp is None:
+                        errs.append(f"approved preset {preset!r}: {rp_err}")
+                    elif not rp.exists():
+                        errs.append(f"approved preset {preset!r} returns file not found: {rp}")
+                    else:
+                        actual_r_sha = hashlib.sha256(rp.read_bytes()).hexdigest()
+                        if actual_r_sha != expected_r_sha:
+                            errs.append(
+                                f"RETURNS_TAMPERED: preset {preset!r} sha256 mismatch "
+                                f"(expected {expected_r_sha[:12]}, got {actual_r_sha[:12]})"
+                            )
 
     return PassportVerificationResult(
         valid=len(errs) == 0,
@@ -199,7 +253,19 @@ def verify_portfolio_passport(
     now: datetime | None = None,
 ) -> PassportVerificationResult:
     p = Path(passport_path)
-    raw = json.loads(p.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return PassportVerificationResult(
+            valid=False, schema_version="", verdict="INVALID", errors=(f"malformed portfolio passport JSON: {exc}",)
+        )
+    if not isinstance(raw, dict):
+        return PassportVerificationResult(
+            valid=False,
+            schema_version="",
+            verdict="INVALID",
+            errors=(f"portfolio passport JSON root must be an object, got {type(raw).__name__}",),
+        )
     errs: list[str] = []
     schema = str(raw.get("schema_version", ""))
     verdict = str(raw.get("verdict", ""))
@@ -214,8 +280,14 @@ def verify_portfolio_passport(
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     exp = raw.get("expires_at")
-    if exp and _parse_iso(str(exp)) < ref_now:
-        errs.append(f"portfolio passport expired at {exp}")
+    if not exp:
+        errs.append("portfolio passport missing required expires_at")
+    else:
+        try:
+            if _parse_iso(str(exp)) < ref_now:
+                errs.append(f"portfolio passport expired at {exp}")
+        except ValueError:
+            errs.append(f"portfolio passport has malformed expires_at={exp!r}")
 
     return PassportVerificationResult(
         valid=len(errs) == 0,

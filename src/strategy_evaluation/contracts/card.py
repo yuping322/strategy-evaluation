@@ -13,6 +13,8 @@ from typing import Any
 
 import yaml
 
+from strategy_evaluation._normalize import is_finite_number
+
 ALLOWED_TRACKS = ("low_freq", "mid_freq", "event_pulse")
 ALLOWED_EXECUTION_TIMINGS = (
     "t_close_to_t1_open",
@@ -66,8 +68,16 @@ class PresetSpec:
         errs: list[str] = []
         if not self.name or not isinstance(self.name, str):
             errs.append("preset missing non-empty name")
+        elif "/" in self.name or "\\" in self.name or ".." in self.name:
+            errs.append(f"preset[{self.name}] contains forbidden path characters")
         if rebalance_type == "periodic":
-            if self.tranche_divisor is None or int(self.tranche_divisor) < 1:
+            td_ok = False
+            if self.tranche_divisor is not None and not isinstance(self.tranche_divisor, bool):
+                try:
+                    td_ok = int(self.tranche_divisor) >= 1
+                except (TypeError, ValueError):
+                    td_ok = False
+            if not td_ok:
                 errs.append(
                     f"preset[{self.name}] periodic strategy requires tranche_divisor >= 1"
                 )
@@ -108,6 +118,8 @@ class StrategyCard:
         errs: list[str] = []
         if not self.strategy_id or not isinstance(self.strategy_id, str):
             errs.append("strategy_id must be a non-empty string")
+        elif "/" in self.strategy_id or "\\" in self.strategy_id or ".." in self.strategy_id:
+            errs.append("strategy_id contains forbidden path characters")
         if self.track not in ALLOWED_TRACKS:
             errs.append(f"invalid track={self.track!r}; allowed={ALLOWED_TRACKS}")
         if self.rebalance_type not in ALLOWED_REBALANCE_TYPES:
@@ -125,13 +137,13 @@ class StrategyCard:
                 f"invalid signal_semantics={self.signal_semantics!r}; "
                 f"allowed={ALLOWED_SIGNAL_SEMANTICS}"
             )
-        if not self.required_data_feeds:
-            errs.append("required_data_feeds must declare at least one feed")
-        if not (0.0 < self.max_portfolio_weight <= 1.0):
+        if not self.required_data_feeds or any(not str(f).strip() for f in self.required_data_feeds):
+            errs.append("required_data_feeds must declare at least one non-empty feed")
+        if not is_finite_number(self.max_portfolio_weight) or not (0.0 < float(self.max_portfolio_weight) <= 1.0):
             errs.append("max_portfolio_weight must be in (0, 1]")
-        if not (0.0 < self.max_single_stock_weight <= 1.0):
+        if not is_finite_number(self.max_single_stock_weight) or not (0.0 < float(self.max_single_stock_weight) <= 1.0):
             errs.append("max_single_stock_weight must be in (0, 1]")
-        if not (0.0 < self.max_industry_weight <= 1.0):
+        if not is_finite_number(self.max_industry_weight) or not (0.0 < float(self.max_industry_weight) <= 1.0):
             errs.append("max_industry_weight must be in (0, 1]")
         if self.signal_origin not in ALLOWED_SIGNAL_ORIGINS:
             errs.append(
@@ -160,8 +172,11 @@ class StrategyCard:
                 f"invalid implementation_form={self.implementation_form!r}; "
                 f"allowed={ALLOWED_IMPLEMENTATION_FORMS}"
             )
-        if self.max_gross_capacity_cny is not None and float(self.max_gross_capacity_cny) <= 0.0:
-            errs.append("max_gross_capacity_cny must be positive when provided")
+        if isinstance(self.hold_days, bool) or int(self.hold_days) < 1:
+            errs.append("hold_days must be >= 1")
+        if self.max_gross_capacity_cny is not None:
+            if not is_finite_number(self.max_gross_capacity_cny) or float(self.max_gross_capacity_cny) <= 0.0:
+                errs.append("max_gross_capacity_cny must be finite and positive when provided")
         seen_names: set[str] = set()
         for preset in self.presets:
             if preset.name in seen_names:
@@ -179,6 +194,17 @@ class StrategyCard:
             "rebalance_type": self.rebalance_type,
             "execution_timing": self.execution_timing,
             "signal_semantics": self.signal_semantics,
+            "hold_days": int(self.hold_days),
+            "benchmark": self.benchmark,
+            "qualified_functions": list(self.qualified_functions),
+            "implementation_form": self.implementation_form,
+            "max_gross_capacity_cny": (
+                round(float(self.max_gross_capacity_cny), 2)
+                if self.max_gross_capacity_cny is not None
+                else None
+            ),
+            "style_groups": sorted(self.style_groups),
+            "approved_horizons": list(self.approved_horizons),
             "required_data_feeds": sorted(self.required_data_feeds),
             "max_portfolio_weight": round(float(self.max_portfolio_weight), 6),
             "max_single_stock_weight": round(float(self.max_single_stock_weight), 6),
@@ -275,15 +301,21 @@ def _infer_benchmark(raw: dict[str, Any], feeds: tuple[str, ...]) -> str:
 
 
 def _safe_weight(val: Any, default: float) -> float:
-    if val is None:
+    if not is_finite_number(val):
         return default
-    try:
-        fval = float(val)
-    except (TypeError, ValueError):
-        return default
+    fval = float(val)
     if fval <= 0.0:
         return default
     return min(fval, 1.0)
+
+
+def _safe_int_opt(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
 
 
 def _parse_presets(data: dict[str, Any], *, is_saa_nested: bool = False) -> tuple[PresetSpec, ...]:
@@ -306,33 +338,37 @@ def _parse_presets(data: dict[str, Any], *, is_saa_nested: bool = False) -> tupl
         return (
             PresetSpec(
                 name="default",
-                params=dict(params_dict or {}),
-                tranche_divisor=int(top_td) if top_td is not None else None,
+                params=dict(params_dict or {}) if isinstance(params_dict, dict) else {},
+                tranche_divisor=_safe_int_opt(top_td),
                 description="default preset",
             ),
         )
     out: list[PresetSpec] = []
     if isinstance(raw_presets, dict):
         for name, cfg in raw_presets.items():
-            cfg = cfg or {}
+            if not isinstance(cfg, dict):
+                cfg = {}
             td = cfg.get("tranche_divisor", top_td)
+            p_raw = cfg.get("params", cfg)
             out.append(
                 PresetSpec(
                     name=str(name),
-                    params=dict(cfg.get("params", cfg) or {}),
-                    tranche_divisor=int(td) if td is not None else None,
+                    params=dict(p_raw) if isinstance(p_raw, dict) else {},
+                    tranche_divisor=_safe_int_opt(td),
                     description=str(cfg.get("description", "")),
                 )
             )
     elif isinstance(raw_presets, list):
         for cfg in raw_presets:
-            cfg = cfg or {}
+            if not isinstance(cfg, dict):
+                cfg = {}
             td = cfg.get("tranche_divisor", top_td)
+            p_raw = cfg.get("params", {})
             out.append(
                 PresetSpec(
                     name=str(cfg.get("name", "")),
-                    params=dict(cfg.get("params", {}) or {}),
-                    tranche_divisor=int(td) if td is not None else None,
+                    params=dict(p_raw) if isinstance(p_raw, dict) else {},
+                    tranche_divisor=_safe_int_opt(td),
                     description=str(cfg.get("description", "")),
                 )
             )
@@ -347,7 +383,13 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
     signal_definition, evidence, parameters).
     """
     if isinstance(card_source, (str, Path)):
-        raw = yaml.safe_load(Path(card_source).read_text(encoding="utf-8")) or {}
+        loaded = yaml.safe_load(Path(card_source).read_text(encoding="utf-8"))
+        if loaded is None:
+            raw = {}
+        elif isinstance(loaded, dict):
+            raw = loaded
+        else:
+            raise ValueError(f"StrategyCard YAML root must be a mapping, got {type(loaded).__name__}")
     elif isinstance(card_source, dict):
         raw = dict(card_source)
     else:
@@ -455,8 +497,8 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
         implementation_form=str(raw.get("implementation_form", "STANDALONE")),
         max_gross_capacity_cny=(
             float(raw["max_gross_capacity_cny"])
-            if raw.get("max_gross_capacity_cny") is not None
-            else None
+            if is_finite_number(raw.get("max_gross_capacity_cny"))
+            else (float("nan") if raw.get("max_gross_capacity_cny") is not None else None)
         ),
         style_groups=tuple(str(x) for x in (raw.get("style_groups") or [])),
         approved_horizons=tuple(str(x) for x in (raw.get("approved_horizons") or ["5D", "20D"])),
@@ -482,7 +524,7 @@ def _strip_docstrings(tree: ast.AST) -> ast.AST:
 def compute_logic_sha256(entrypoint_obj: Any | None, card: StrategyCard) -> str:
     """Compute AST-normalized source hash + canonical card JSON hash."""
     h = hashlib.sha256()
-    card_bytes = json.dumps(card.to_canonical_dict(), sort_keys=True, separators=(",", ":")).encode(
+    card_bytes = json.dumps(card.to_canonical_dict(), sort_keys=True, separators=(",", ":"), default=str).encode(
         "utf-8"
     )
     h.update(b"CARD:")

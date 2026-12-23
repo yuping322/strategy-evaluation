@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from strategy_evaluation.contracts.card import StrategyCard
 
-ALLOWED_ROUTES = ("MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REGIME_SCOPED")
+ALLOWED_ROUTES = ("MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REGIME_SCOPED", "CONDITIONAL_REGIME")
 ALLOWED_SCHEMA_VERSIONS = ("factor_manifest/1.0", "factor_manifest/1.1")
 
 
@@ -55,9 +56,11 @@ class ManifestValidationResult:
 
 
 def _opt_float(val: Any) -> float | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"Manifest numeric field must be finite, got {val!r}")
     return f
 
 

@@ -101,7 +101,7 @@ def _dummy_replay(
 
 
 def test_version_is_0_3_3() -> None:
-    assert __version__ == "0.3.3"
+    assert __version__ == "0.3.4"
 
 
 def test_replay_semantics_monthly_carry_forward_and_daily_entry_cohort() -> None:

@@ -20,6 +20,8 @@ from typing import Any, Mapping
 import pandas as pd
 import yaml
 
+from strategy_evaluation import __version__ as _PKG_VERSION
+from strategy_evaluation._normalize import is_finite_number, normalize_date_series
 from strategy_evaluation.passport.schema import verify_strategy_passport
 
 ALLOWED_APPROVAL_STATES = ("SHADOW", "PAPER", "ACTIVE")
@@ -60,7 +62,7 @@ def export_passports_for_fpe(
     scenario_id: str = "se_1x",
     approval_state: str = "PAPER",
     source_id: str = "strategy-evaluation",
-    source_version: str = "0.3.3",
+    source_version: str = _PKG_VERSION,
     known_at: datetime | None = None,
     verify_weights: bool = True,
     fail_on_invalid: bool = False,
@@ -92,7 +94,16 @@ def export_passports_for_fpe(
     skipped: dict[str, list[str]] = {}
 
     for pp_path in passport_files:
-        raw = json.loads(pp_path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(pp_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            err_msg = f"malformed passport JSON: {exc}"
+            if fail_on_invalid:
+                raise ValueError(f"Invalid strategy passport {pp_path.name!r}: {err_msg}") from exc
+            skipped[pp_path.stem] = [err_msg]
+            continue
+        if not isinstance(raw, dict):
+            continue
         if raw.get("schema_version") != "strategy_passport/1.0":
             continue  # ignore portfolio passports or unrelated json files
         sid = str(raw.get("strategy_id") or pp_path.stem)
@@ -119,7 +130,7 @@ def export_passports_for_fpe(
         weights_sha = str(p_info.get("weights_sha256") or "")
         max_w = float(raw.get("max_portfolio_weight") or 0.25)
         rec_range = raw.get("recommended_weight_range") or [0.0, max_w]
-        if isinstance(rec_range, (list, tuple)) and len(rec_range) == 2 and float(rec_range[1]) > 0:
+        if isinstance(rec_range, (list, tuple)) and len(rec_range) == 2 and is_finite_number(rec_range[1]) and float(rec_range[1]) > 0:
             effective_max_w = min(max_w, float(rec_range[1]))
         else:
             effective_max_w = max_w
@@ -140,15 +151,20 @@ def export_passports_for_fpe(
                 r_path = (pp_path.parent / r_path).resolve()
             if r_path.exists():
                 rdf = pd.read_parquet(r_path)
-                if not rdf.empty and {"date", "net_return_1x"}.issubset(rdf.columns):
+                ret_col = (
+                    "net_return_2x"
+                    if ("2x" in str(scenario_id).lower() and "net_return_2x" in rdf.columns)
+                    else "net_return_1x"
+                )
+                if not rdf.empty and {"date", ret_col}.issubset(rdf.columns):
                     pnl_frames.append(
                         pd.DataFrame(
                             {
                                 "strategy_id": sid,
                                 "strategy_version": version,
                                 "scenario_id": scenario_id,
-                                "trade_date": pd.to_datetime(rdf["date"]),
-                                "net_return": pd.to_numeric(rdf["net_return_1x"], errors="coerce"),
+                                "trade_date": normalize_date_series(rdf["date"]),
+                                "net_return": pd.to_numeric(rdf[ret_col], errors="coerce"),
                                 "known_at": known_at_iso,
                             }
                         )
@@ -273,6 +289,9 @@ def export_passports_for_fpe(
 
     if pnl_frames:
         pnl_all = pd.concat(pnl_frames, ignore_index=True)
+        pnl_all["trade_date"] = normalize_date_series(pnl_all["trade_date"])
+        pnl_all = pnl_all[pnl_all["net_return"].apply(is_finite_number)]
+        pnl_all = pnl_all.drop_duplicates(subset=["trade_date", "strategy_id"], keep="last")
         # Align to common trading calendar across exported strategies so FPE RunBundle is immediately runnable
         date_counts = pnl_all.groupby("trade_date")["strategy_id"].nunique()
         common_dates = date_counts[date_counts == pnl_all["strategy_id"].nunique()].index

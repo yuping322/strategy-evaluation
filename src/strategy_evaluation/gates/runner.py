@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_series, sanitize_filename_token
 from strategy_evaluation.bundle.reference import ReferenceBundle
 from strategy_evaluation.contracts.card import StrategyCard, compute_logic_sha256
 from strategy_evaluation.contracts.factor_manifest import FactorManifest
@@ -49,7 +50,7 @@ def _mean_consecutive_weight_overlap(norm_w: pd.DataFrame) -> float:
     if norm_w.empty:
         return 1.0
     w = norm_w.copy()
-    w["date"] = pd.to_datetime(w["date"]).dt.normalize()
+    w["date"] = normalize_date_series(w["date"])
     dates = sorted(w["date"].unique())
     if len(dates) < 3:
         return 1.0
@@ -98,9 +99,10 @@ def _resolve_replay_semantics(
         return max(1, int(card.hold_days)), False
 
     # Periodic strategy with auto semantics
-    sig_dates = pd.to_datetime(norm_w["date"]).dt.normalize().nunique()
-    d_min = pd.to_datetime(norm_w["date"]).min()
-    d_max = pd.to_datetime(norm_w["date"]).max()
+    norm_dates = normalize_date_series(norm_w["date"])
+    sig_dates = norm_dates.nunique()
+    d_min = norm_dates.min()
+    d_max = norm_dates.max()
     span_days = int(((panel.close_mat.index >= d_min) & (panel.close_mat.index <= d_max)).sum())
     if span_days <= 0:
         return 1, False
@@ -182,9 +184,17 @@ def evaluate_strategy(
             reasons=tuple(card_errs),
             issued_at=now_dt.isoformat(),
             expires_at=exp_dt.isoformat(),
+            version=card.version,
+            max_portfolio_weight=card.max_portfolio_weight,
+            qualified_functions=card.qualified_functions,
+            implementation_form=card.implementation_form,
+            max_gross_capacity_cny=card.max_gross_capacity_cny,
+            style_groups=card.style_groups,
+            approved_horizons=card.approved_horizons,
         )
-        passport.save(out_dir / f"{passport.strategy_id}_passport.json")
-        (out_dir / f"{passport.strategy_id}_passport.md").write_text(
+        safe_sid = sanitize_filename_token(passport.strategy_id, fallback="INVALID_STRATEGY_ID")
+        passport.save(out_dir / f"{safe_sid}_passport.json")
+        (out_dir / f"{safe_sid}_passport.md").write_text(
             render_strategy_passport_md(passport), encoding="utf-8"
         )
         return passport
@@ -200,15 +210,18 @@ def evaluate_strategy(
     all_warnings: list[str] = []
     manifest_commit: str | None = None
     best_weight_range = (0.0, 0.0)
+    best_score: tuple[float, float] = (-1e9, -1e9)
     trials_used = prior_trials
 
+    # Phase 1: Run Gate 1 across ALL presets first so any Gate 1 fail-all prevents orphaned
+    # weights/returns files or contradictory PASS ledger entries for earlier presets.
+    phase1_passed: list[tuple[object, pd.DataFrame, object]] = []
     for preset in card.presets:
-        trials_used += 1
         if mode == "entrypoint":
             assert builder is not None
             assert market_data is not None
             ctx = StrategyContext(
-                market_data=market_data,
+                market_data=market_data.copy(),
                 as_of=None,
                 preset_params=dict(preset.params),
                 card=card,
@@ -260,6 +273,37 @@ def evaluate_strategy(
                     soft_warnings=g1.soft_warnings,
                 )
             )
+        else:
+            phase1_passed.append((preset, norm_w, g1))
+
+    if gate1_fail_all_reasons:
+        for preset in card.presets:
+            trials_used += 1
+            if preset.name not in preset_results:
+                fail_note = tuple(gate1_fail_all_reasons)
+                rejected[preset.name] = list(fail_note)
+                preset_results[preset.name] = asdict(
+                    PresetEvaluationSummary(
+                        preset=preset.name,
+                        passed=False,
+                        weights_path=None,
+                        weights_sha256=None,
+                        fill_ratio_50w=0.0,
+                        fill_ratio_100w=0.0,
+                        excess_cagr_2x=0.0,
+                        ann_turnover_1way=0.0,
+                        nw_alpha_ann=0.0,
+                        nw_tstat=0.0,
+                        pbo_cscv=1.0,
+                        dsr=0.0,
+                        max_corr=1.0,
+                        delta_sharpe_full=0.0,
+                        delta_mdd_full=0.0,
+                        delta_sharpe_fpe=0.0,
+                        reasons=fail_note,
+                        soft_warnings=(),
+                    )
+                )
             ledger.record(
                 scope="strategy",
                 family_id=card.effective_family_id,
@@ -267,10 +311,12 @@ def evaluate_strategy(
                 preset_or_profile=preset.name,
                 verdict="REJECT",
                 sharpe=0.0,
-                meta={"gate1_fail": True},
+                meta={"gate1_fail_all": True},
             )
-            continue
+        phase1_passed = []
 
+    for preset, norm_w, g1 in phase1_passed:
+        trials_used += 1
         eff_hold_days, eff_carry_fwd = _resolve_replay_semantics(
             norm_w, panel, card, carry_forward_weights
         )
@@ -311,7 +357,10 @@ def evaluate_strategy(
         r_sha: str | None = None
         if p_passed:
             approved.append(preset.name)
-            best_weight_range = g4.recommended_weight_range
+            score = (float(g4.delta_sharpe_full), float(g2.excess_cagr_2x))
+            if score > best_score:
+                best_score = score
+                best_weight_range = g4.recommended_weight_range
             w_file = weights_dir / f"{card.strategy_id}__{preset.name}.parquet"
             norm_w.to_parquet(w_file, index=False)
             w_rel_path = str(w_file.relative_to(out_dir))
@@ -352,6 +401,8 @@ def evaluate_strategy(
             soft_warnings=tuple(p_warnings),
             returns_path=r_rel_path,
             returns_sha256=r_sha,
+            replay_hold_days=eff_hold_days,
+            replay_carry_forward=eff_carry_fwd,
         )
         preset_results[preset.name] = asdict(summary)
         ledger.record(
