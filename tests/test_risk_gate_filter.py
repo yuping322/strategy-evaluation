@@ -11,6 +11,8 @@ import pytest
 
 from strategy_evaluation.contracts.card import FactorDependency, PresetSpec, StrategyCard
 from strategy_evaluation.contracts.factor_manifest import (
+    AdmittedFactorEntry,
+    FactorManifest,
     compute_manifest_sha256,
     load_factor_manifest,
     validate_card_against_manifest,
@@ -790,3 +792,238 @@ def test_round6_null_blank_symbols_and_extreme_magnitude_fwl_overflow() -> None:
     assert float(np.max(np.abs(r_lin.to_numpy()))) < 1e-12
     corr_ov = float(np.corrcoef(r_noisy.iloc[0].to_numpy(), sc_ov.iloc[0].to_numpy() / 1e200)[0, 1])
     assert abs(corr_ov) < 1e-10
+
+
+def test_round7_framework_type_immutability_numeric_and_state_guards() -> None:
+    """Regression tests for Round-7 framework validators, 1e307 FWL stability, and state guards."""
+    dates = pd.bdate_range("2024-01-02", periods=3)
+    assets = [f"{i + 1:06d}.SZ" for i in range(50)]
+    rng = np.random.default_rng(20261223)
+    f = pd.DataFrame(rng.normal(0.0, 1.0, (3, 50)), index=dates, columns=assets)
+    m1 = _signed_manifest(
+        {"f1": {"route": "GATE_ONLY", "direction": 1, "best_horizon": 10, "gate6_pass": False}}
+    )
+
+    # 1. Strict bool validators on RiskGateConfig & filter_target_weights
+    with pytest.raises(TypeError, match="neutralize must be a bool"):
+        RiskGateConfig(neutralize="false")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="renormalize_weights must be a bool"):
+        RiskGateConfig(renormalize_weights="false")  # type: ignore[arg-type]
+    for bad_kw in [{"drop_frac": "0.2"}, {"drop_frac": None}, {"buffer_frac": "0.05"}, {"buffer_frac": None}]:
+        with pytest.raises(ValueError, match="must be a finite float"):
+            RiskGateConfig(**bad_kw)  # type: ignore[arg-type]
+
+    # 2. Iterable coercion to tuple -> frozen config stays hashable & never exhausts generators
+    cfg_gen = RiskGateConfig(
+        allowed_routes=(r for r in ["GATE_ONLY"]),  # type: ignore[arg-type]
+        factor_ids=["f1"],  # type: ignore[arg-type]
+        neutralize=False,
+    )
+    assert isinstance(cfg_gen.allowed_routes, tuple) and cfg_gen.allowed_routes == ("GATE_ONLY",)
+    assert isinstance(cfg_gen.factor_ids, tuple) and cfg_gen.factor_ids == ("f1",)
+    assert isinstance(hash(cfg_gen), int)
+    flt_gen = RiskGateFilter(m1, cfg_gen)
+    assert flt_gen.factor_ids == ("f1",)
+
+    # 3. fwl_neutralize_panel min_cross_section & style_controls validation
+    sc = pd.DataFrame(rng.normal(0.0, 1.0, (3, 50)), index=dates, columns=assets)
+    with pytest.raises(ValueError, match="min_cross_section must be int >= 3"):
+        fwl_neutralize_panel(f, log_mktcap=sc, min_cross_section=0)
+    with pytest.raises(ValueError, match="min_cross_section must be int >= 3"):
+        fwl_neutralize_panel(f, log_mktcap=sc, min_cross_section=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="style_controls must be a Mapping"):
+        fwl_neutralize_panel(f, style_controls=[sc])  # type: ignore[arg-type]
+
+    # 4. Boolean symbol & boolean factor panel must fail closed
+    f_bool_col = f.copy()
+    f_bool_col.columns = [True if i == 0 else c for i, c in enumerate(f.columns)]
+    with pytest.raises(TypeError, match="boolean symbol"):
+        flt_gen.compute_composite_score({"f1": f_bool_col})
+
+    f_bool_vals = pd.DataFrame(np.ones((3, 50), dtype=bool), index=dates, columns=assets)
+    with pytest.raises(TypeError, match="boolean dtype"):
+        flt_gen.compute_composite_score({"f1": f_bool_vals})
+
+    # 5. 50-stock 1e307 style control & factor (would overflow bincount sum without L-inf pre-scaling)
+    sc_307 = pd.DataFrame(np.tile(np.linspace(1e307, 2e307, 50), (3, 1)), index=dates, columns=assets)
+    ind = pd.DataFrame(np.tile(["A", "B"], (3, 25)), index=dates, columns=assets, dtype=object)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        r_sc307 = fwl_neutralize_panel(f, style_controls={"huge": sc_307}, industry=ind)
+        r_f307 = fwl_neutralize_panel(f * 1e307, log_mktcap=sc, industry=ind)
+    assert len(caught) == 0, [str(w.message) for w in caught]
+    assert np.isfinite(r_sc307.to_numpy()).all()
+    assert np.isfinite(r_f307.to_numpy()).all()
+    corr_307 = float(np.corrcoef(r_sc307.iloc[0].to_numpy(), sc_307.iloc[0].to_numpy() / 1e307)[0, 1])
+    assert abs(corr_307) < 1e-10
+
+    # 6. build_neutralization_controls_from_market_data guards (mktcap_cols str, dup cols, stripped industry)
+    md = pd.DataFrame(
+        {
+            "date": np.repeat(dates[:2], 5),
+            "symbol": assets[:5] * 2,
+            "market_cap": [1e9] * 10,
+            "industry": [" 银行 "] * 10,
+        }
+    )
+    with pytest.raises(TypeError, match="mktcap_cols must be a tuple/iterable"):
+        build_neutralization_controls_from_market_data(md, mktcap_cols="market_cap")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duplicate column names"):
+        build_neutralization_controls_from_market_data(pd.concat([md, md[["market_cap"]]], axis=1))
+    _, ind_stripped = build_neutralization_controls_from_market_data(md)
+    assert ind_stripped is not None and ind_stripped.iloc[0, 0] == "银行"
+
+    # 7. drop_frac=0.0 + eval_dates + initial_held must NOT revert to stale initial_held on non-eval day
+    flt0 = RiskGateFilter(m1, RiskGateConfig(drop_frac=0.0, buffer_frac=0.0, neutralize=False))
+    res0 = flt0.compute_keep_mask({"f1": f}, initial_held=[assets[0]], eval_dates=[dates[0]])
+    assert bool(res0.keep_mask.iloc[0].all())
+    assert bool(res0.keep_mask.iloc[1].all())
+    assert bool(res0.keep_mask.iloc[2].all())
+    with pytest.raises(TypeError, match="eval_dates must be an iterable"):
+        flt0.compute_keep_mask({"f1": f}, eval_dates="2024-01-02")  # type: ignore[arg-type]
+
+    # 8. filter_target_weights guards (non-DataFrame, duplicate columns, string renormalize)
+    tw = pd.DataFrame({"date": [dates[0], dates[0]], "symbol": [assets[0], assets[1]], "weight": [0.5, 0.5]})
+    with pytest.raises(TypeError, match="target_weights must be a pandas.DataFrame"):
+        flt0.filter_target_weights("not_a_df", res0)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="renormalize must be a bool"):
+        flt0.filter_target_weights(tw, res0, renormalize="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duplicate column names"):
+        flt0.filter_target_weights(pd.concat([tw, tw[["weight"]]], axis=1), res0)
+
+    # 9. Warning-free mixed date parsing
+    f_mixed_dt = f.copy()
+    f_mixed_dt.index = [20240102, "2024-01-03", "2024/01/04"]
+    with warnings.catch_warnings(record=True) as dt_caught:
+        warnings.simplefilter("always")
+        comp_mixed = flt0.compute_composite_score({"f1": f_mixed_dt})
+    assert len(dt_caught) == 0, [str(w.message) for w in dt_caught]
+    assert list(comp_mixed.index) == list(dates)
+
+
+def test_round9_mixed_tz_bool_mktcap_nonscalar_industry_and_mixed_initial_held() -> None:
+    """Regression tests for Round-9 mixed-tz dates, bool mktcap, non-scalar industry, and mixed initial_held."""
+    dates = pd.bdate_range("2024-01-02", periods=4)
+    assets = [f"{i + 1:06d}.SZ" for i in range(15)]
+    rng = np.random.default_rng(909)
+    f = pd.DataFrame(rng.normal(0.0, 1.0, (4, 15)), index=dates, columns=assets)
+    m1 = _signed_manifest(
+        {"f1": {"route": "GATE_ONLY", "direction": 1, "best_horizon": 10, "gate6_pass": False}}
+    )
+    flt = RiskGateFilter(m1, RiskGateConfig(drop_frac=0.2, buffer_frac=0.05, neutralize=False))
+
+    # 1. Mixed timezone ISO strings parse cleanly to tz-naive DatetimeIndex with 0 warnings
+    f_tz = f.copy()
+    f_tz.index = [
+        "2024-01-02T00:00:00+08:00",
+        "2024-01-03T00:00:00+00:00",
+        "2024-01-04T00:00:00+08:00",
+        "2024-01-05T00:00:00-05:00",
+    ]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        comp_tz = flt.compute_composite_score({"f1": f_tz})
+    assert len(caught) == 0, [str(w.message) for w in caught]
+    assert isinstance(comp_tz.index, pd.DatetimeIndex) and comp_tz.index.tz is None
+    assert list(comp_tz.index) == list(dates)
+    assert comp_tz.index.dtype == np.dtype('datetime64[ns]')
+    f_det = pd.DataFrame(np.tile(np.arange(15, dtype=float), (4, 1)), index=dates, columns=assets)
+    res_tz = flt.compute_keep_mask({'f1': f_det})
+    tw_tz = pd.DataFrame({'date': ['2024-01-02T00:00:00+08:00', '2024-01-03T00:00:00+00:00'], 'symbol': [assets[-1], assets[-1]], 'weight': [0.5, 0.5]})
+    out_tz = flt.filter_target_weights(tw_tz, res_tz)
+    assert len(out_tz) == 2 and list(out_tz['date']) == [dates[0], dates[1]]
+
+    # 2. Boolean market_cap column in market_data must fail closed
+    md_bool_mc = pd.DataFrame(
+        {
+            "date": np.repeat(dates[:2], 5),
+            "symbol": assets[:5] * 2,
+            "market_cap": [True, False, True, True, False] * 2,
+        }
+    )
+    with pytest.raises(TypeError, match="boolean dtype"):
+        build_neutralization_controls_from_market_data(md_bool_mc)
+
+    # 3. Non-scalar & boolean values in industry (long & wide) must fail closed
+    md_list_ind = pd.DataFrame(
+        {
+            "date": np.repeat(dates[:2], 5),
+            "symbol": assets[:5] * 2,
+            "industry": [["Tech"] if i == 0 else "Fin" for i in range(10)],
+        }
+    )
+    with pytest.raises(TypeError, match="non-scalar"):
+        build_neutralization_controls_from_market_data(md_list_ind)
+
+    ind_list_wide = pd.DataFrame(
+        np.tile(["A", "B", "C"], (4, 5)), index=dates, columns=assets, dtype=object
+    )
+    ind_list_wide.iloc[0, 0] = ["A"]
+    with pytest.raises(TypeError, match="non-scalar"):
+        fwl_neutralize_panel(f, industry=ind_list_wide)
+
+    ind_bool_wide = pd.DataFrame(
+        np.tile(["A", "B", "C"], (4, 5)), index=dates, columns=assets, dtype=object
+    )
+    ind_bool_wide.iloc[0, 0] = True
+    with pytest.raises(TypeError, match="boolean value"):
+        fwl_neutralize_panel(f, industry=ind_bool_wide)
+
+    # 4. Mixed negative float + string in initial_held treats negative weight consistently as NOT held
+    f_ord = pd.DataFrame(np.tile(np.arange(15, dtype=float), (4, 1)), index=dates, columns=assets)
+    res_neg = flt.compute_keep_mask(
+        {"f1": f_ord},
+        initial_held={assets[3]: -0.5, assets[14]: "true"},
+        eval_dates=[dates[1]],
+    )
+    # Day 0 is non-eval day: only assets[14] was held, NOT assets[3] (-0.5)
+    assert not bool(res_neg.keep_mask.loc[dates[0], assets[3]])
+    assert bool(res_neg.keep_mask.loc[dates[0], assets[14]])
+
+
+def test_round10_subnormal_weight_renorm_and_programmatic_manifest_direction() -> None:
+    """Regression tests for Round-10 subnormal weight overflow and programmatic manifest direction guard."""
+    dates = pd.bdate_range("2024-01-02", periods=3)
+    assets = [f"{i + 1:06d}.SZ" for i in range(15)]
+    f = pd.DataFrame(np.tile(np.arange(15, dtype=float), (3, 1)), index=dates, columns=assets)
+    m1 = _signed_manifest(
+        {"f1": {"route": "GATE_ONLY", "direction": 1, "best_horizon": 10, "gate6_pass": False}}
+    )
+    flt = RiskGateFilter(m1, RiskGateConfig(drop_frac=0.2, buffer_frac=0.0, neutralize=False))
+    res = flt.compute_keep_mask({"f1": f})
+
+    # 1. Subnormal surviving weight (1e-320) must renormalize cleanly to 0.5 without inf/NaN
+    tw_sub = pd.DataFrame(
+        {
+            "date": [dates[0], dates[0]],
+            "symbol": [assets[-1], assets[0]],
+            "weight": [1e-320, 0.5],
+        }
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out_sub = flt.filter_target_weights(tw_sub, res, renormalize=True)
+    assert len(caught) == 0, [str(w.message) for w in caught]
+    assert len(out_sub) == 1
+    assert np.isfinite(out_sub["weight"].iloc[0])
+    assert np.isclose(out_sub["weight"].iloc[0], 0.5)
+
+    # 2. Programmatic FactorManifest with invalid direction=0 must fail closed
+    bad_fm = FactorManifest(
+        schema_version="factor_manifest/1.0",
+        factor_compute_commit="abc",
+        factor_evaluation_commit="def",
+        generated_at="2026-12-22T00:00:00Z",
+        factors={
+            "f1": AdmittedFactorEntry(
+                factor_id="f1",
+                route="GATE_ONLY",
+                direction=0,
+                best_horizon=10,
+                gate6_pass=False,
+            )
+        },
+        manifest_sha256="0" * 64,
+    )
+    with pytest.raises(ValueError, match="invalid direction"):
+        RiskGateFilter(bad_fm, RiskGateConfig(neutralize=False))

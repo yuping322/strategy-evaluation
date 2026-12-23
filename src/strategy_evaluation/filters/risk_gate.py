@@ -10,6 +10,7 @@ and excludes the worst ``drop_frac`` tail with optional hysteresis ``buffer_frac
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +42,10 @@ _MISSING_INDUSTRY_TOKENS = frozenset({"", "nan", "none", "null", "na", "n/a", "<
 
 
 def _is_missing_industry_value(val: Any) -> bool:
+    if isinstance(val, (bool, np.bool_)):
+        raise TypeError(f"industry contains boolean value: {val!r}")
+    if isinstance(val, (list, tuple, set, dict, np.ndarray, pd.Series, pd.Index)):
+        raise TypeError(f"industry contains non-scalar value of type {type(val).__name__}")
     if val is None or pd.isna(val):
         return True
     if isinstance(val, str):
@@ -48,10 +53,68 @@ def _is_missing_industry_value(val: Any) -> bool:
     return str(val).strip().lower() in _MISSING_INDUSTRY_TOKENS
 
 
+def _validate_bool(val: Any, *, name: str) -> bool:
+    if not isinstance(val, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a bool, got {type(val).__name__}: {val!r}")
+    return bool(val)
+
+
+def _reject_bool_series(series: pd.Series, *, name: str) -> None:
+    if pd.api.types.is_bool_dtype(series.dtype):
+        raise TypeError(f"{name} has boolean dtype; numeric values required")
+    if pd.api.types.is_object_dtype(series.dtype) and any(
+        isinstance(v, (bool, np.bool_)) for v in series
+    ):
+        raise TypeError(f"{name} contains boolean values; numeric values required")
+
+
+def _validate_finite_float(val: Any, *, name: str) -> float:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite float, got {val!r}")
+    fv = float(val)
+    if not np.isfinite(fv):
+        raise ValueError(f"{name} must be a finite float, got {val!r}")
+    return fv
+
+
+def _validate_int_ge(val: Any, *, minimum: int, name: str) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{name} must be int >= {minimum}, got {val!r}")
+    iv = int(val)
+    if iv < minimum:
+        raise ValueError(f"{name} must be int >= {minimum}, got {val!r}")
+    return iv
+
+
+def _validate_str_tuple(
+    values: Any,
+    *,
+    name: str,
+    allow_empty: bool = False,
+    reject_duplicates: bool = False,
+) -> tuple[str, ...]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
+        raise TypeError(
+            f"{name} must be a tuple/iterable of strings, not {type(values).__name__}"
+        )
+    items = tuple(values)
+    if not allow_empty and len(items) == 0:
+        raise ValueError(f"{name} cannot be an empty tuple/sequence (must be non-empty)")
+    if any((not isinstance(x, str) or not x.strip()) for x in items):
+        raise ValueError(f"{name} must contain non-empty strings, got {items!r}")
+    if reject_duplicates and len(set(items)) != len(items):
+        raise ValueError(f"{name} contains duplicates: {items!r}")
+    return items
+
+
 def _canonicalize_symbol_list(values: Iterable[Any], *, name: str) -> list[str]:
-    """Canonicalize A-share symbols while failing closed on null or blank entries."""
+    """Canonicalize A-share symbols while failing closed on null, boolean, container, or blank entries."""
     out: list[str] = []
     for raw in values:
+        if isinstance(raw, (bool, np.bool_)):
+            raise TypeError(f"{name} contains boolean symbol value: {raw!r}")
+        if isinstance(raw, (list, tuple, set, dict, np.ndarray, pd.Series, pd.Index)):
+            raise TypeError(f"{name} contains non-scalar symbol value of type {type(raw).__name__}")
         if raw is None or pd.isna(raw):
             raise ValueError(f"{name} contains null/NaN symbol value")
         s = str(raw).strip()
@@ -76,78 +139,67 @@ class RiskGateConfig:
     renormalize_weights: bool = True
 
     def __post_init__(self) -> None:
-        if isinstance(self.drop_frac, (bool, np.bool_)) or not np.isfinite(self.drop_frac):
-            raise ValueError(f"drop_frac must be a finite float, got {self.drop_frac!r}")
-        if not (0.0 <= float(self.drop_frac) < 1.0):
+        df_v = _validate_finite_float(self.drop_frac, name="drop_frac")
+        if not (0.0 <= df_v < 1.0):
             raise ValueError(f"drop_frac must be in [0.0, 1.0), got {self.drop_frac!r}")
 
-        if isinstance(self.buffer_frac, (bool, np.bool_)) or not np.isfinite(self.buffer_frac):
-            raise ValueError(f"buffer_frac must be a finite float, got {self.buffer_frac!r}")
-        if float(self.buffer_frac) < 0.0:
+        bf_v = _validate_finite_float(self.buffer_frac, name="buffer_frac")
+        if bf_v < 0.0:
             raise ValueError(f"buffer_frac must be >= 0.0, got {self.buffer_frac!r}")
-        if float(self.drop_frac) + float(self.buffer_frac) >= 1.0:
+        if df_v + bf_v >= 1.0:
             raise ValueError(
                 f"drop_frac + buffer_frac must be < 1.0, got "
                 f"{self.drop_frac!r} + {self.buffer_frac!r}"
             )
-        if float(self.drop_frac) == 0.0 and float(self.buffer_frac) > 0.0:
+        if df_v == 0.0 and bf_v > 0.0:
             raise ValueError(
                 f"buffer_frac must be 0.0 when drop_frac == 0.0, got buffer_frac={self.buffer_frac!r}"
             )
+        object.__setattr__(self, "drop_frac", df_v)
+        object.__setattr__(self, "buffer_frac", bf_v)
 
-        if isinstance(self.min_valid_factors, (bool, np.bool_)) or not isinstance(
-            self.min_valid_factors, (int, np.integer)
-        ):
-            raise ValueError(
-                f"min_valid_factors must be int >= 1, got {self.min_valid_factors!r}"
-            )
-        if int(self.min_valid_factors) < 1:
-            raise ValueError(
-                f"min_valid_factors must be int >= 1, got {self.min_valid_factors!r}"
-            )
-
-        if isinstance(self.min_cross_section, (bool, np.bool_)) or not isinstance(
-            self.min_cross_section, (int, np.integer)
-        ):
-            raise ValueError(
-                f"min_cross_section must be int >= 3, got {self.min_cross_section!r}"
-            )
-        if int(self.min_cross_section) < 3:
-            raise ValueError(
-                f"min_cross_section must be int >= 3, got {self.min_cross_section!r}"
-            )
+        object.__setattr__(self, "neutralize", _validate_bool(self.neutralize, name="neutralize"))
+        object.__setattr__(
+            self,
+            "renormalize_weights",
+            _validate_bool(self.renormalize_weights, name="renormalize_weights"),
+        )
+        object.__setattr__(
+            self,
+            "min_valid_factors",
+            _validate_int_ge(self.min_valid_factors, minimum=1, name="min_valid_factors"),
+        )
+        object.__setattr__(
+            self,
+            "min_cross_section",
+            _validate_int_ge(self.min_cross_section, minimum=3, name="min_cross_section"),
+        )
 
         if self.missing_score_policy not in ("exclude", "keep"):
             raise ValueError(
                 f"missing_score_policy must be 'exclude' or 'keep', "
                 f"got {self.missing_score_policy!r}"
             )
-        if isinstance(self.allowed_routes, (str, bytes)):
-            raise TypeError(
-                f"allowed_routes must be a tuple of route strings, not {type(self.allowed_routes).__name__}"
-            )
-        if not self.allowed_routes:
-            raise ValueError("allowed_routes must be non-empty")
-        invalid_routes = [r for r in self.allowed_routes if r not in ALLOWED_ROUTES]
+
+        routes_tuple = _validate_str_tuple(
+            self.allowed_routes, name="allowed_routes", allow_empty=False
+        )
+        invalid_routes = [r for r in routes_tuple if r not in ALLOWED_ROUTES]
         if invalid_routes:
             raise ValueError(
                 f"allowed_routes contains unsupported routes: {invalid_routes}; "
                 f"allowed={ALLOWED_ROUTES}"
             )
+        object.__setattr__(self, "allowed_routes", routes_tuple)
 
         if self.factor_ids is not None:
-            if isinstance(self.factor_ids, (str, bytes)):
-                raise TypeError(
-                    f"factor_ids must be a tuple of factor ID strings, not {type(self.factor_ids).__name__}"
-                )
-            if len(self.factor_ids) == 0:
-                raise ValueError("factor_ids cannot be an empty tuple (use None for all)")
-            if any((not isinstance(fid, str) or not fid.strip()) for fid in self.factor_ids):
-                raise ValueError(
-                    f"factor_ids must contain non-empty strings, got {self.factor_ids!r}"
-                )
-            if len(set(self.factor_ids)) != len(self.factor_ids):
-                raise ValueError(f"factor_ids contains duplicates: {self.factor_ids!r}")
+            fids_tuple = _validate_str_tuple(
+                self.factor_ids,
+                name="factor_ids",
+                allow_empty=False,
+                reject_duplicates=True,
+            )
+            object.__setattr__(self, "factor_ids", fids_tuple)
 
     @classmethod
     def neut6_drop20_buf5(cls) -> RiskGateConfig:
@@ -205,25 +257,43 @@ def _normalize_dt_index(idx: pd.Index | pd.Series, *, name: str) -> pd.DatetimeI
             else:
                 # Use stripped string view so mixed YYYYMMDD ints + ISO strings never parse as epoch ns
                 s_clean = s_raw.map(lambda v: np.nan if pd.isna(v) else str(v).strip())
-                dt_idx = pd.DatetimeIndex(pd.to_datetime(s_clean, errors="coerce"))
-                if dt_idx.isna().any() and not s_raw.isna().all():
-                    dt_idx = pd.DatetimeIndex(
-                        pd.to_datetime(s_clean, format="mixed", errors="coerce")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", FutureWarning)
+                    parsed = pd.to_datetime(s_clean, format="ISO8601", errors="coerce")
+                if parsed.isna().any() and not s_raw.isna().all():
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", FutureWarning)
+                        parsed = pd.to_datetime(s_clean, format="mixed", errors="coerce")
+                if pd.api.types.is_object_dtype(parsed.dtype):
+                    # Mixed timezone offsets: strip each timestamp's tz locally (matching uniform-tz behavior)
+                    parsed = pd.to_datetime(
+                        parsed.map(
+                            lambda v: pd.NaT
+                            if pd.isna(v)
+                            else (v.replace(tzinfo=None) if hasattr(v, "replace") else v)
+                        ),
+                        errors="coerce",
                     )
+                dt_idx = pd.DatetimeIndex(parsed)
 
     if dt_idx.isna().any():
         raise ValueError(f"{name} contains unparseable/NaT date values")
     if dt_idx.tz is not None:
         dt_idx = dt_idx.tz_localize(None)
-    return dt_idx.normalize()
+    return dt_idx.normalize().as_unit("ns")
 
 
-def _to_float64_array(df: pd.DataFrame) -> np.ndarray:
-    """Convert any numeric / PyArrow-nullable / object DataFrame safely to float64 ndarray."""
+def _to_float64_array(df: pd.DataFrame, *, name: str = "panel") -> np.ndarray:
+    """Convert any numeric / PyArrow-nullable / object DataFrame safely to float64 ndarray.
+
+    Explicitly rejects boolean columns so boolean masks are never silently cast to 0.0/1.0 factors.
+    """
     if df.empty:
         return np.empty(df.shape, dtype=np.float64)
     if all(dt == np.dtype(np.float64) for dt in df.dtypes):
         return df.to_numpy(dtype=np.float64, copy=False)
+    for i, col in enumerate(df.columns):
+        _reject_bool_series(df.iloc[:, i], name=f"{name} column {col!r}")
     try:
         return df.to_numpy(dtype=np.float64, na_value=np.nan)
     except (TypeError, ValueError):
@@ -253,7 +323,8 @@ def _to_bool_array(df: pd.DataFrame) -> np.ndarray:
         if isinstance(v, (bool, np.bool_)):
             parsed[i] = bool(v)
         elif isinstance(v, (int, float, np.integer, np.floating)):
-            parsed[i] = bool(v) if np.isfinite(float(v)) else False
+            fv = float(v)
+            parsed[i] = np.isfinite(fv) and fv > 0.0
         elif isinstance(v, str):
             tok = v.strip().lower()
             if tok in ("true", "1", "yes"):
@@ -299,6 +370,12 @@ def build_neutralization_controls_from_market_data(
     """
     if not isinstance(market_data, pd.DataFrame):
         raise TypeError(f"market_data must be a pandas.DataFrame, got {type(market_data)!r}")
+    mktcap_cols_t = _validate_str_tuple(mktcap_cols, name="mktcap_cols", allow_empty=True)
+    if not isinstance(industry_col, str) or not industry_col.strip():
+        raise ValueError(f"industry_col must be a non-empty string, got {industry_col!r}")
+    if market_data.columns.has_duplicates:
+        dup_cols = market_data.columns[market_data.columns.duplicated()].unique().tolist()
+        raise ValueError(f"market_data contains duplicate column names: {dup_cols}")
     if market_data.empty:
         return None, None
 
@@ -321,10 +398,11 @@ def build_neutralization_controls_from_market_data(
     df = df.drop_duplicates(subset=["date", "symbol"], keep="last")
 
     log_mktcap_df: pd.DataFrame | None = None
-    present_mc = [c for c in mktcap_cols if c in df.columns]
+    present_mc = [c for c in mktcap_cols_t if c in df.columns]
     if present_mc:
         mv = pd.Series(np.nan, index=df.index, dtype=np.float64)
         for col in present_mc:
+            _reject_bool_series(df[col], name=f"market_data[{col!r}]")
             vals = pd.to_numeric(df[col], errors="coerce").astype(np.float64)
             vals = vals.where(np.isfinite(vals) & (vals > 0.0))
             mv = mv.where(mv.notna(), vals)
@@ -340,7 +418,9 @@ def build_neutralization_controls_from_market_data(
     if industry_col in df.columns:
         ind_s = df[industry_col].astype(object)
         missing_mask = ind_s.map(_is_missing_industry_value)
-        ind_s = ind_s.where(~missing_mask, None)
+        ind_s = ind_s.where(~missing_mask, None).map(
+            lambda v: None if v is None else str(v).strip()
+        )
         df["_industry"] = ind_s
         industry_df = (
             df.pivot(index="date", columns="symbol", values="_industry")
@@ -390,7 +470,19 @@ def _fwl_neutralize_arrays(
             continue
 
         y = f_arr[t, idx].astype(np.float64, copy=True)
+        y_scale = float(np.max(np.abs(y)))
+        if y_scale > 0.0 and np.isfinite(y_scale):
+            y /= y_scale
+        else:
+            y_scale = 1.0
+
         X = np.column_stack([sa[t, idx] for sa in style_arrs]) if k > 0 else None
+        if X is not None:
+            X = X.astype(np.float64, copy=True)
+            x_pre_max = np.max(np.abs(X), axis=0)
+            nz_pre = np.isfinite(x_pre_max) & (x_pre_max > 0.0)
+            if bool(nz_pre.any()):
+                X[:, nz_pre] /= x_pre_max[nz_pre]
 
         if ind_arr is not None:
             ind_clean = np.array([str(v).strip() for v in ind_row[idx]], dtype=object)
@@ -401,7 +493,6 @@ def _fwl_neutralize_arrays(
             counts = np.bincount(inv, minlength=n_g).astype(np.float64)
             y -= (np.bincount(inv, weights=y, minlength=n_g) / counts)[inv]
             if X is not None:
-                X = X.copy()
                 for c in range(k):
                     xc_mean = np.bincount(inv, weights=X[:, c], minlength=n_g) / counts
                     X[:, c] -= xc_mean[inv]
@@ -410,13 +501,12 @@ def _fwl_neutralize_arrays(
                 continue
             y -= y.mean()
             if X is not None:
-                X = X - X.mean(axis=0, keepdims=True)
+                X -= X.mean(axis=0, keepdims=True)
 
         if X is not None and k > 0:
             col_max = np.max(np.abs(X), axis=0)
             active_cols = np.isfinite(col_max) & (col_max > 0.0)
             if bool(active_cols.any()):
-                # Pre-scale by L-inf before L2 norm to prevent overflow on extreme magnitudes (e.g. 1e200)
                 X_pre = X[:, active_cols] / col_max[active_cols]
                 col_norms = np.linalg.norm(X_pre, axis=0)
                 nz = col_norms > 0.0
@@ -430,7 +520,7 @@ def _fwl_neutralize_arrays(
                 resid = y
         else:
             resid = y
-        out[t, idx] = resid
+        out[t, idx] = resid * y_scale
 
     return out
 
@@ -453,10 +543,15 @@ def fwl_neutralize_panel(
     design matrix. Mathematically equivalent to full industry one-hot + style OLS
     while avoiding dense dummy matrices.
     """
+    min_cs = _validate_int_ge(min_cross_section, minimum=3, name="min_cross_section")
+    if style_controls is not None and not isinstance(style_controls, Mapping):
+        raise TypeError(
+            f"style_controls must be a Mapping[str, DataFrame], got {type(style_controls).__name__}"
+        )
     f_df = _canonicalize_wide_frame(factor, name="factor")
     dates = f_df.index
     assets = f_df.columns
-    f_arr = _to_float64_array(f_df)
+    f_arr = _to_float64_array(f_df, name="factor")
 
     if eligible is not None:
         e_df = _canonicalize_wide_frame(eligible, name="eligible")
@@ -485,7 +580,7 @@ def fwl_neutralize_panel(
         e_arr,
         style_arrs,
         ind_arr,
-        min_cross_section=int(min_cross_section),
+        min_cross_section=min_cs,
     )
     return pd.DataFrame(out, index=dates, columns=assets)
 
@@ -501,6 +596,8 @@ class RiskGateFilter:
         self.manifest: FactorManifest = (
             manifest if isinstance(manifest, FactorManifest) else load_factor_manifest(manifest)
         )
+        if config is not None and not isinstance(config, RiskGateConfig):
+            raise TypeError(f"config must be a RiskGateConfig, got {type(config).__name__}")
         self.config: RiskGateConfig = config or RiskGateConfig()
         self.entries: dict[str, AdmittedFactorEntry] = self._resolve_entries()
         self.factor_ids: tuple[str, ...] = tuple(self.entries.keys())
@@ -537,6 +634,12 @@ class RiskGateFilter:
             raise ValueError(
                 f"No factors in manifest match allowed_routes={self.config.allowed_routes!r}"
             )
+        for fid, entry in selected.items():
+            if isinstance(entry.direction, (bool, np.bool_)) or entry.direction not in (-1, 1):
+                raise ValueError(
+                    f"Manifest factor {fid!r} has invalid direction={entry.direction!r}; "
+                    f"expected -1 or 1"
+                )
         return selected
 
     def compute_composite_score(
@@ -552,6 +655,14 @@ class RiskGateFilter:
 
         Higher score = safer / stronger stock; worst tail (lowest scores) is gated out.
         """
+        if not isinstance(factor_panels, Mapping):
+            raise TypeError(
+                f"factor_panels must be a Mapping[str, DataFrame], got {type(factor_panels).__name__}"
+            )
+        if style_controls is not None and not isinstance(style_controls, Mapping):
+            raise TypeError(
+                f"style_controls must be a Mapping[str, DataFrame], got {type(style_controls).__name__}"
+            )
         missing_fids = [fid for fid in self.factor_ids if fid not in factor_panels]
         if missing_fids:
             raise KeyError(f"factor_panels missing manifest factors: {missing_fids}")
@@ -659,6 +770,10 @@ class RiskGateFilter:
         """
         eval_date_set: set[pd.Timestamp] | None = None
         if eval_dates is not None:
+            if isinstance(eval_dates, (str, bytes)) or not isinstance(eval_dates, Iterable):
+                raise TypeError(
+                    f"eval_dates must be an iterable of dates, not {type(eval_dates).__name__}"
+                )
             eval_list = list(eval_dates)
             if len(eval_list) == 0:
                 raise ValueError("eval_dates cannot be empty (use None to evaluate all dates)")
@@ -753,7 +868,10 @@ class RiskGateFilter:
 
             if not is_eval_day:
                 keep_t = (prev_kept & elig_t) if prev_kept is not None else elig_t.copy()
-            elif drop_frac <= 0.0 or n_valid < min_cs:
+            elif drop_frac <= 0.0:
+                keep_t = elig_t.copy()
+                prev_kept = keep_t
+            elif n_valid < min_cs:
                 keep_t = elig_t.copy()
             else:
                 vals = sc_t[valid_t]
@@ -817,6 +935,16 @@ class RiskGateFilter:
         proportionally rescales surviving weights on each date to preserve the
         pre-filter daily gross weight (capped at 1.0).
         """
+        if not isinstance(target_weights, pd.DataFrame):
+            raise TypeError(
+                f"target_weights must be a pandas.DataFrame, got {type(target_weights)!r}"
+            )
+        if target_weights.columns.has_duplicates:
+            dup_cols = target_weights.columns[target_weights.columns.duplicated()].unique().tolist()
+            raise ValueError(f"target_weights contains duplicate column names: {dup_cols}")
+        if renormalize is not None:
+            _validate_bool(renormalize, name="renormalize")
+
         mask_df = keep_mask.keep_mask if isinstance(keep_mask, RiskGateResult) else keep_mask
         mask_df = _canonicalize_wide_frame(mask_df, name="keep_mask")
         mask_vals = _to_bool_array(mask_df)
@@ -879,8 +1007,8 @@ class RiskGateFilter:
             kept_gross = kept.groupby("date")["weight"].transform("sum")
             target_gross = kept["date"].map(orig_gross).clip(upper=1.0)
             positive = kept_gross > 0.0
-            kept.loc[positive, "weight"] = kept.loc[positive, "weight"] * (
-                target_gross.loc[positive] / kept_gross.loc[positive]
-            )
+            kept.loc[positive, "weight"] = (
+                kept.loc[positive, "weight"] / kept_gross.loc[positive]
+            ) * target_gross.loc[positive]
 
         return kept.sort_values(["date", "symbol"]).reset_index(drop=True)
