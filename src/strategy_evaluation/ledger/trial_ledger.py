@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from strategy_evaluation.contracts._json import loads_strict_json
+
 
 @dataclass(frozen=True)
 class TrialRecord:
@@ -38,8 +40,8 @@ class TrialLedger:
             if not line:
                 continue
             try:
-                raw = json.loads(line)
-            except json.JSONDecodeError:
+                raw = loads_strict_json(line)
+            except (json.JSONDecodeError, ValueError):
                 warnings.warn(
                     f"Skipping malformed JSONL line {lineno} in {self.path}",
                     UserWarning,

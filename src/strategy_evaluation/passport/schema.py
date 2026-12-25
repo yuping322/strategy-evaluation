@@ -11,6 +11,7 @@ from typing import Any
 
 import pandas as pd
 
+from strategy_evaluation.contracts._json import loads_strict_json
 from strategy_evaluation.contracts.protocol import compute_weights_sha256
 
 STRATEGY_PASSPORT_SCHEMA = "strategy_passport/1.0"
@@ -159,8 +160,8 @@ def verify_strategy_passport(
 ) -> PassportVerificationResult:
     p = Path(passport_path)
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+        raw = loads_strict_json(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
         return PassportVerificationResult(
             valid=False, schema_version="", verdict="INVALID", errors=(f"malformed passport JSON: {exc}",)
         )
@@ -254,8 +255,8 @@ def verify_portfolio_passport(
 ) -> PassportVerificationResult:
     p = Path(passport_path)
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+        raw = loads_strict_json(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
         return PassportVerificationResult(
             valid=False, schema_version="", verdict="INVALID", errors=(f"malformed portfolio passport JSON: {exc}",)
         )

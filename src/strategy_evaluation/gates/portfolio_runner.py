@@ -5,7 +5,6 @@ Accepts either a static portfolio_profile YAML or an FPE portfolio_release.json 
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,6 +14,7 @@ import yaml
 
 from strategy_evaluation._normalize import is_finite_number, normalize_date_series
 from strategy_evaluation.bundle.reference import ReferenceBundle
+from strategy_evaluation.contracts._json import loads_strict_json
 from strategy_evaluation.contracts.protocol import normalize_signals_frame
 from strategy_evaluation.execution.portfolio_netting import (
     ALLOWED_OVERLAP_POLICIES,
@@ -46,7 +46,7 @@ def load_fpe_release_as_profile(
     overlay: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convert an FPE STRATEGY_BUDGET portfolio_release.json into an offline audit profile."""
-    raw = json.loads(Path(release_path).read_text(encoding="utf-8"))
+    raw = loads_strict_json(Path(release_path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"FPE release JSON root must be an object, got {type(raw).__name__}")
     if raw.get("decision_level") and raw.get("decision_level") != "STRATEGY_BUDGET":
@@ -72,7 +72,7 @@ def load_fpe_release_as_profile(
         if not preset:
             pp_path = p_dir / f"{sid}_passport.json"
             if pp_path.exists():
-                pp_raw = json.loads(pp_path.read_text(encoding="utf-8"))
+                pp_raw = loads_strict_json(pp_path.read_text(encoding="utf-8"))
                 approved = pp_raw.get("approved_presets") or []
                 preset = str(approved[0]) if approved else ""
             else:
@@ -203,7 +203,7 @@ def evaluate_portfolio(
             reasons.extend(f"[{sid}] {e}" for e in ver.errors)
             continue
 
-        pp_raw = json.loads(pp_path.read_text(encoding="utf-8"))
+        pp_raw = loads_strict_json(pp_path.read_text(encoding="utf-8"))
         approved = pp_raw.get("approved_presets") or []
         if preset not in approved:
             reasons.append(

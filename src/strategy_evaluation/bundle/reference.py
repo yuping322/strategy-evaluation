@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,6 +11,7 @@ from typing import Any
 import pandas as pd
 
 from strategy_evaluation._normalize import normalize_date_index
+from strategy_evaluation.contracts._json import loads_strict_json
 
 DEFAULT_BUNDLE_TTL_DAYS = 30
 ENV_BUNDLE_DIR = "STRATEGY_EVAL_BUNDLE_DIR"
@@ -73,13 +73,13 @@ def load_reference_bundle(
     meta_path = path / "bundle_meta.json"
     if not meta_path.exists():
         raise BundleMissingError(f"Missing bundle_meta.json in {path}")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta = loads_strict_json(meta_path.read_text(encoding="utf-8"))
     if not isinstance(meta, dict):
         raise ValueError(f"bundle_meta.json root must be a JSON object, got {type(meta).__name__}")
 
     feeds_path = path / "production_feeds_catalog.json"
     if feeds_path.exists():
-        feeds_raw = json.loads(feeds_path.read_text(encoding="utf-8"))
+        feeds_raw = loads_strict_json(feeds_path.read_text(encoding="utf-8"))
         if not isinstance(feeds_raw, dict):
             raise ValueError(
                 f"production_feeds_catalog.json root must be a JSON object, got {type(feeds_raw).__name__}"

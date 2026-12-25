@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from strategy_evaluation.contracts._json import loads_strict_json
 from strategy_evaluation.contracts.card import StrategyCard
 
 ALLOWED_ROUTES = ("MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REGIME_SCOPED", "CONDITIONAL_REGIME")
@@ -72,7 +73,7 @@ def _opt_int(val: Any) -> int | None:
 
 def load_factor_manifest(source: str | Path | dict[str, Any]) -> FactorManifest:
     if isinstance(source, (str, Path)):
-        raw = json.loads(Path(source).read_text(encoding="utf-8"))
+        raw = loads_strict_json(Path(source).read_text(encoding="utf-8"))
     elif isinstance(source, dict):
         raw = source
     else:

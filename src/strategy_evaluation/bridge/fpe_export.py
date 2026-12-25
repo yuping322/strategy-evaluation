@@ -22,6 +22,7 @@ import yaml
 
 from strategy_evaluation import __version__ as _PKG_VERSION
 from strategy_evaluation._normalize import is_finite_number, normalize_date_series
+from strategy_evaluation.contracts._json import loads_strict_json
 from strategy_evaluation.passport.schema import verify_strategy_passport
 
 ALLOWED_APPROVAL_STATES = ("SHADOW", "PAPER", "ACTIVE")
@@ -95,8 +96,8 @@ def export_passports_for_fpe(
 
     for pp_path in passport_files:
         try:
-            raw = json.loads(pp_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as exc:
+            raw = loads_strict_json(pp_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, ValueError, OSError) as exc:
             err_msg = f"malformed passport JSON: {exc}"
             if fail_on_invalid:
                 raise ValueError(f"Invalid strategy passport {pp_path.name!r}: {err_msg}") from exc
@@ -284,7 +285,7 @@ def export_passports_for_fpe(
         "specs": runtime_specs,
     }
     (run_bundle_dir / "runtime_specs.json").write_text(
-        json.dumps(specs_doc, indent=2, ensure_ascii=False), encoding="utf-8"
+        json.dumps(specs_doc, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8"
     )
 
     if pnl_frames:
