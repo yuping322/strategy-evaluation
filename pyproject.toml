@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-quant-core = ["quant-core>=1.0.1,<2.0"]
+quant-core = ["quant-core>=1.0.2,<2.0"]
 dev = ["pytest>=8.0", "hypothesis>=6.100", "ruff>=0.6"]
 
 [project.scripts]
