@@ -14,6 +14,18 @@ import pandas as pd
 from strategy_evaluation._normalize import normalize_date_series
 
 ENV_QDATA_ROOT = "QDATA_ROOT"
+ENV_QDATA_MARKET_DATA_DIR = "QDATA_MARKET_DATA_DIR"
+
+
+def resolve_qdata_root(qdata_root: str | Path | None = None) -> Path | None:
+    """Resolve qdata root from explicit path, QDATA_ROOT, or QDATA_MARKET_DATA_DIR."""
+    if qdata_root is not None:
+        raw = str(qdata_root).strip()
+        return Path(raw) if raw else None
+    env_val = os.environ.get(ENV_QDATA_ROOT) or os.environ.get(ENV_QDATA_MARKET_DATA_DIR)
+    if env_val and env_val.strip():
+        return Path(env_val.strip())
+    return None
 LAKE_SUBDIRS = ("", "daily", "quarterly", "meta", "event", "macro")
 _YEAR_RE = re.compile(r"(19\d{2}|20\d{2})")
 
@@ -120,9 +132,12 @@ def load_qdata_table(
     as_of: str | pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Load a partitioned ZSTD Parquet table from Shared_Quant_Market_Data_FullA with partition pruning & strict PIT."""
-    resolved = qdata_root or os.environ.get(ENV_QDATA_ROOT)
+    resolved = resolve_qdata_root(qdata_root)
     if not resolved:
-        raise QDataLakeError(f"qdata root not specified; pass --qdata-root or set {ENV_QDATA_ROOT}")
+        raise QDataLakeError(
+            f"qdata root not specified; pass --qdata-root or set "
+            f"{ENV_QDATA_ROOT} / {ENV_QDATA_MARKET_DATA_DIR}"
+        )
     root = Path(resolved)
     target = _resolve_table_dir(root, table_name)
 

@@ -20,6 +20,7 @@ from strategy_evaluation.data.qdata_lake import (
     QDataLakeError,
     load_qdata_benchmark_returns,
     load_qdata_market_panel,
+    resolve_qdata_root,
 )
 from strategy_evaluation.gates.portfolio_runner import evaluate_portfolio
 from strategy_evaluation.gates.runner import evaluate_strategy
@@ -37,12 +38,6 @@ def _read_frame(path: str) -> pd.DataFrame:
 
 
 def _load_market_data_from_args(args: argparse.Namespace) -> pd.DataFrame:
-    if getattr(args, "qdata_root", None):
-        return load_qdata_market_panel(
-            args.qdata_root,
-            start_date=getattr(args, "start_date", None),
-            end_date=getattr(args, "end_date", None),
-        )
     if getattr(args, "market_data", None):
         df = _read_frame(args.market_data)
         start_d = getattr(args, "start_date", None)
@@ -56,20 +51,33 @@ def _load_market_data_from_args(args: argparse.Namespace) -> pd.DataFrame:
                 df = df[dt <= pd.Timestamp(end_d)]
             df = df.reset_index(drop=True)
         return df
-    raise ValueError("Must supply either --qdata-root (Shared_Quant_Market_Data_FullA) or --market-data")
+    resolved_qdata = resolve_qdata_root(getattr(args, "qdata_root", None))
+    if resolved_qdata:
+        return load_qdata_market_panel(
+            resolved_qdata,
+            start_date=getattr(args, "start_date", None),
+            end_date=getattr(args, "end_date", None),
+        )
+    raise ValueError(
+        "Default qdata source requires --qdata-root or QDATA_ROOT / QDATA_MARKET_DATA_DIR "
+        "(or pass --market-data for flat parquet/csv fallback)"
+    )
 
 
 def _load_benchmark_from_args(
     args: argparse.Namespace, default_benchmark: str | None = None
 ) -> tuple[pd.Series | None, str | None]:
     bench_code = getattr(args, "benchmark", None) or default_benchmark
-    if not bench_code or not getattr(args, "qdata_root", None):
+    if not bench_code or getattr(args, "market_data", None):
+        return None, bench_code
+    resolved_qdata = resolve_qdata_root(getattr(args, "qdata_root", None))
+    if not resolved_qdata:
         return None, bench_code
     if str(bench_code).strip().upper() in ("EW_FULLA", "EQUAL_WEIGHT"):
         return None, "EW_FullA"
     try:
         ser = load_qdata_benchmark_returns(
-            args.qdata_root,
+            resolved_qdata,
             str(bench_code),
             start_date=getattr(args, "start_date", None),
             end_date=getattr(args, "end_date", None),
@@ -96,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode_grp.add_argument("--entrypoint", help="Callable entrypoint 'pkg.mod:build_fn' (can issue PASS).")
     mode_grp.add_argument("--signals", help="Static signals parquet/csv (max PRELIMINARY).")
     p_check.add_argument("--card", required=True, help="Path to StrategyCard YAML.")
-    data_grp = p_check.add_mutually_exclusive_group(required=True)
+    data_grp = p_check.add_mutually_exclusive_group(required=False)
     data_grp.add_argument("--qdata-root", help="Path to Shared_Quant_Market_Data_FullA root directory.")
     data_grp.add_argument("--market-data", help="Path to flat PIT market data parquet/csv.")
     p_check.add_argument("--start-date", help="Optional start date (YYYY-MM-DD) for qdata lake.")
@@ -117,7 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     psrc_grp.add_argument("--profile", help="Path to static portfolio_profile.yaml.")
     psrc_grp.add_argument("--fpe-release", help="Path to FPE STRATEGY_BUDGET portfolio_release.json to audit.")
     p_port.add_argument("--passports-dir", required=True, help="Directory containing strategy passports.")
-    pdata_grp = p_port.add_mutually_exclusive_group(required=True)
+    pdata_grp = p_port.add_mutually_exclusive_group(required=False)
     pdata_grp.add_argument("--qdata-root", help="Path to Shared_Quant_Market_Data_FullA root directory.")
     pdata_grp.add_argument("--market-data", help="Path to flat PIT market data parquet/csv.")
     p_port.add_argument("--start-date", help="Optional start date (YYYY-MM-DD) for qdata lake.")
