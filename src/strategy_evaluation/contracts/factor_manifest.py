@@ -19,7 +19,7 @@ ALLOWED_SCHEMA_VERSIONS = ("factor_manifest/1.0", "factor_manifest/1.1")
 def compute_manifest_sha256(raw: dict[str, Any]) -> str:
     """Compute canonical SHA-256 hex digest over manifest payload excluding manifest_sha256."""
     payload = {k: v for k, v in raw.items() if k != "manifest_sha256"}
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

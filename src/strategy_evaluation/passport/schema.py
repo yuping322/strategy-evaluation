@@ -5,17 +5,25 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
+from strategy_evaluation._normalize import is_finite_number
 from strategy_evaluation.contracts._json import loads_strict_json
 from strategy_evaluation.contracts.protocol import compute_weights_sha256
 
 STRATEGY_PASSPORT_SCHEMA = "strategy_passport/1.0"
 PORTFOLIO_PASSPORT_SCHEMA = "portfolio_passport/1.0"
+
+
+def compute_passport_sha256(payload: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 hex digest over passport fields excluding passport_sha256."""
+    body = {k: v for k, v in payload.items() if k != "passport_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str, allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -73,14 +81,17 @@ class StrategyPassport:
     max_gross_capacity_cny: float | None = None
     style_groups: tuple[str, ...] = ()
     approved_horizons: tuple[str, ...] = ("5D", "20D")
+    passport_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["passport_sha256"] = compute_passport_sha256(d)
+        return d
 
     def save(self, path: str | Path) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+        out.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False, default=str, allow_nan=False), encoding="utf-8")
         return out
 
 
@@ -113,14 +124,17 @@ class PortfolioPassport:
     max_gross_capacity_cny: float | None = None
     style_groups: tuple[str, ...] = ()
     approved_horizons: tuple[str, ...] = ("5D", "20D")
+    passport_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["passport_sha256"] = compute_passport_sha256(d)
+        return d
 
     def save(self, path: str | Path) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+        out.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False, default=str, allow_nan=False), encoding="utf-8")
         return out
 
 
@@ -140,15 +154,19 @@ def _parse_iso(ts: str) -> datetime:
 
 
 def _resolve_contained_path(base_dir: Path, raw_path: str) -> tuple[Path | None, str | None]:
-    p = Path(raw_path)
-    if p.is_absolute():
-        return p, None
+    """Resolve raw_path strictly within base_dir, rejecting escapes, null bytes, and directory-self paths."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned:
+        return None, f"PATH_TRAVERSAL: invalid empty or null-byte path {raw_path!r}"
+    p = Path(cleaned)
     base_res = base_dir.resolve()
-    resolved = (base_res / p).resolve()
+    resolved = p.resolve() if p.is_absolute() else (base_res / p).resolve()
     try:
-        resolved.relative_to(base_res)
+        rel = resolved.relative_to(base_res)
     except ValueError:
-        return None, f"PATH_TRAVERSAL: relative path {raw_path!r} escapes passport directory"
+        return None, f"PATH_TRAVERSAL: path {raw_path!r} escapes passport directory"
+    if str(rel) in ("", "."):
+        return None, f"PATH_TRAVERSAL: path {raw_path!r} resolves to base directory itself"
     return resolved, None
 
 
@@ -181,6 +199,30 @@ def verify_strategy_passport(
         errs.append(f"passport verdict is {verdict!r} (must be 'PASS' for admission)")
     if raw.get("mode") != "entrypoint":
         errs.append(f"passport mode is {raw.get('mode')!r} (only 'entrypoint' may grant PASS)")
+
+    declared_sha = str(raw.get("passport_sha256") or "")
+    if not declared_sha:
+        errs.append("PASSPORT_TAMPERED: missing required passport_sha256 integrity digest")
+    else:
+        actual_pp_sha = compute_passport_sha256(raw)
+        if declared_sha != actual_pp_sha:
+            errs.append(
+                f"PASSPORT_TAMPERED: passport_sha256 mismatch "
+                f"(expected {declared_sha[:12]}, got {actual_pp_sha[:12]})"
+            )
+
+    raw_reasons = raw.get("reasons")
+    if raw_reasons is not None and (not isinstance(raw_reasons, list) or len(raw_reasons) > 0):
+        errs.append("PASSPORT_INCONSISTENT: PASS passport contains non-empty or non-list rejection reasons")
+
+    raw_mpw = raw.get("max_portfolio_weight")
+    if raw_mpw is not None and (not is_finite_number(raw_mpw) or not (0.0 < float(raw_mpw) <= 1.0)):
+        errs.append(f"PASSPORT_INCONSISTENT: invalid max_portfolio_weight={raw_mpw!r}")
+
+    raw_cap = raw.get("max_gross_capacity_cny")
+    if raw_cap is not None and (not is_finite_number(raw_cap) or float(raw_cap) <= 0.0):
+        errs.append(f"PASSPORT_INCONSISTENT: invalid max_gross_capacity_cny={raw_cap!r}")
+
     approved_presets = raw.get("approved_presets")
     if not isinstance(approved_presets, list) or not approved_presets:
         errs.append("passport has no approved_presets")
@@ -189,51 +231,99 @@ def verify_strategy_passport(
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     exp = raw.get("expires_at")
+    exp_dt: datetime | None = None
     if not exp:
         errs.append("passport missing required expires_at")
     else:
         try:
-            if _parse_iso(str(exp)) < ref_now:
+            exp_dt = _parse_iso(str(exp))
+            if exp_dt < ref_now:
                 errs.append(f"passport expired at {exp}")
         except ValueError:
             errs.append(f"passport has malformed expires_at={exp!r}")
 
-    if verify_weights and not errs:
-        preset_results = raw.get("preset_results") or {}
-        for preset in raw.get("approved_presets") or []:
+    issued = raw.get("issued_at")
+    if issued:
+        try:
+            issued_dt = _parse_iso(str(issued))
+            if issued_dt > ref_now + timedelta(days=1):
+                errs.append(f"PASSPORT_INCONSISTENT: future-dated issued_at ({issued}) > now")
+            if exp_dt is not None and issued_dt > exp_dt:
+                errs.append(f"PASSPORT_INCONSISTENT: issued_at ({issued}) > expires_at ({exp})")
+        except ValueError:
+            errs.append(f"passport has malformed issued_at={issued!r}")
+
+    raw_pr = raw.get("preset_results")
+    if raw_pr is None:
+        preset_results: dict[str, Any] = {}
+    elif not isinstance(raw_pr, dict):
+        errs.append(f"PASSPORT_INCONSISTENT: preset_results must be a dict, got {type(raw_pr).__name__}")
+        preset_results = {}
+    else:
+        preset_results = raw_pr
+    if isinstance(approved_presets, list):
+        for preset in approved_presets:
+            info = preset_results.get(preset)
+            if not isinstance(info, dict):
+                errs.append(f"PASSPORT_INCONSISTENT: approved preset {preset!r} missing from preset_results")
+                continue
+            if info.get("passed") is not True:
+                errs.append(f"PASSPORT_INCONSISTENT: approved preset {preset!r} has passed={info.get('passed')!r}")
+
+    if verify_weights and isinstance(approved_presets, list):
+        has_prior_errs = len(errs) > 0
+        for preset in approved_presets:
             info = preset_results.get(preset) or {}
+            if not isinstance(info, dict):
+                continue
             w_path = info.get("weights_path")
             expected_sha = info.get("weights_sha256")
-            if not w_path or not expected_sha:
-                errs.append(f"approved preset {preset!r} missing weights_path or weights_sha256")
+            if w_path:
+                wp, wp_err = _resolve_contained_path(p.parent, str(w_path))
+                if wp_err is not None or wp is None:
+                    errs.append(f"approved preset {preset!r}: {wp_err}")
+                    continue
+            else:
+                wp = None
+            r_path = info.get("returns_path")
+            expected_r_sha = info.get("returns_sha256")
+            rp: Path | None = None
+            if r_path:
+                rp, rp_err = _resolve_contained_path(p.parent, str(r_path))
+                if rp_err is not None or rp is None:
+                    errs.append(f"approved preset {preset!r}: {rp_err}")
+                    rp = None
+            if has_prior_errs:
                 continue
-            wp, wp_err = _resolve_contained_path(p.parent, str(w_path))
-            if wp_err is not None or wp is None:
-                errs.append(f"approved preset {preset!r}: {wp_err}")
+            if not w_path or not isinstance(expected_sha, str) or not expected_sha.strip() or wp is None:
+                errs.append(f"approved preset {preset!r} missing or invalid weights_path/weights_sha256")
                 continue
-            if not wp.exists():
+            if not wp.is_file():
                 errs.append(f"approved preset {preset!r} weights file not found: {wp}")
                 continue
-            df = pd.read_parquet(wp)
-            actual_sha = compute_weights_sha256(df)
+            try:
+                df = pd.read_parquet(wp)
+                actual_sha = compute_weights_sha256(df)
+            except Exception as exc:
+                errs.append(f"WEIGHTS_CORRUPTED: preset {preset!r} unreadable parquet ({exc})")
+                continue
             if actual_sha != expected_sha:
                 errs.append(
                     f"WEIGHTS_TAMPERED: preset {preset!r} sha256 mismatch "
                     f"(expected {expected_sha[:12]}, got {actual_sha[:12]})"
                 )
-            r_path = info.get("returns_path")
-            expected_r_sha = info.get("returns_sha256")
-            if r_path or expected_r_sha:
-                if not r_path or not expected_r_sha:
-                    errs.append(f"approved preset {preset!r} has incomplete returns_path/returns_sha256")
-                else:
-                    rp, rp_err = _resolve_contained_path(p.parent, str(r_path))
-                    if rp_err is not None or rp is None:
-                        errs.append(f"approved preset {preset!r}: {rp_err}")
-                    elif not rp.exists():
+            if r_path or expected_r_sha is not None:
+                if not r_path or not isinstance(expected_r_sha, str) or not expected_r_sha.strip():
+                    errs.append(f"approved preset {preset!r} has incomplete or invalid returns_path/returns_sha256")
+                elif rp is not None:
+                    if not rp.is_file():
                         errs.append(f"approved preset {preset!r} returns file not found: {rp}")
                     else:
-                        actual_r_sha = hashlib.sha256(rp.read_bytes()).hexdigest()
+                        try:
+                            actual_r_sha = hashlib.sha256(rp.read_bytes()).hexdigest()
+                        except OSError as exc:
+                            errs.append(f"RETURNS_CORRUPTED: preset {preset!r} unreadable returns file ({exc})")
+                            continue
                         if actual_r_sha != expected_r_sha:
                             errs.append(
                                 f"RETURNS_TAMPERED: preset {preset!r} sha256 mismatch "
@@ -274,21 +364,80 @@ def verify_portfolio_passport(
         errs.append(f"unexpected schema_version={schema!r}")
     if verdict != "PASS":
         errs.append(f"portfolio passport verdict is {verdict!r} (must be 'PASS')")
-    if not raw.get("sleeves"):
-        errs.append("portfolio passport has empty sleeves list")
+    raw_sleeves = raw.get("sleeves")
+    if not isinstance(raw_sleeves, list) or len(raw_sleeves) == 0:
+        errs.append("portfolio passport has empty or non-list sleeves")
+    else:
+        tot_sl_w = 0.0
+        for idx_s, sl in enumerate(raw_sleeves):
+            if not isinstance(sl, dict):
+                errs.append(f"PASSPORT_INCONSISTENT: sleeve[{idx_s}] must be an object")
+                continue
+            if not str(sl.get("strategy_id") or "").strip():
+                errs.append(f"PASSPORT_INCONSISTENT: sleeve[{idx_s}] missing strategy_id")
+            if not str(sl.get("preset") or "").strip():
+                errs.append(f"PASSPORT_INCONSISTENT: sleeve[{idx_s}] missing preset")
+            w_val = sl.get("weight")
+            if not is_finite_number(w_val) or float(w_val) <= 0.0:
+                errs.append(f"PASSPORT_INCONSISTENT: sleeve[{idx_s}] invalid weight={w_val!r}")
+            else:
+                tot_sl_w += float(w_val)
+        if tot_sl_w <= 0.0 or tot_sl_w > 1.0 + 1e-6:
+            errs.append(f"PASSPORT_INCONSISTENT: portfolio sleeve weights sum={tot_sl_w:.4f} outside (0, 1]")
+
+    net_pol = raw.get("netting_policy")
+    if net_pol not in ("weighted_sum", "max_cap"):
+        errs.append(f"PASSPORT_INCONSISTENT: invalid netting_policy={net_pol!r}")
+
+    ov_caps = raw.get("overlay_caps")
+    if ov_caps is not None and not isinstance(ov_caps, dict):
+        errs.append(f"PASSPORT_INCONSISTENT: overlay_caps must be a dict, got {type(ov_caps).__name__}")
+    elif isinstance(ov_caps, dict):
+        for cap_k in ("max_single_stock_weight", "max_industry_weight"):
+            if cap_k in ov_caps and ov_caps[cap_k] is not None:
+                if not is_finite_number(ov_caps[cap_k]) or not (0.0 < float(ov_caps[cap_k]) <= 1.0):
+                    errs.append(f"PASSPORT_INCONSISTENT: invalid overlay_caps.{cap_k}={ov_caps[cap_k]!r}")
+
+    declared_sha = str(raw.get("passport_sha256") or "")
+    if not declared_sha:
+        errs.append("PASSPORT_TAMPERED: missing required passport_sha256 integrity digest")
+    else:
+        actual_pp_sha = compute_passport_sha256(raw)
+        if declared_sha != actual_pp_sha:
+            errs.append(
+                f"PASSPORT_TAMPERED: passport_sha256 mismatch "
+                f"(expected {declared_sha[:12]}, got {actual_pp_sha[:12]})"
+            )
+
+    raw_reasons = raw.get("reasons")
+    if raw_reasons is not None and (not isinstance(raw_reasons, list) or len(raw_reasons) > 0):
+        errs.append("PASSPORT_INCONSISTENT: PASS portfolio passport contains non-empty or non-list rejection reasons")
 
     ref_now = now or datetime.now(timezone.utc)
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
     exp = raw.get("expires_at")
+    exp_dt: datetime | None = None
     if not exp:
         errs.append("portfolio passport missing required expires_at")
     else:
         try:
-            if _parse_iso(str(exp)) < ref_now:
+            exp_dt = _parse_iso(str(exp))
+            if exp_dt < ref_now:
                 errs.append(f"portfolio passport expired at {exp}")
         except ValueError:
             errs.append(f"portfolio passport has malformed expires_at={exp!r}")
+
+    issued = raw.get("issued_at")
+    if issued:
+        try:
+            issued_dt = _parse_iso(str(issued))
+            if issued_dt > ref_now + timedelta(days=1):
+                errs.append(f"PASSPORT_INCONSISTENT: future-dated issued_at ({issued}) > now")
+            if exp_dt is not None and issued_dt > exp_dt:
+                errs.append(f"PASSPORT_INCONSISTENT: issued_at ({issued}) > expires_at ({exp})")
+        except ValueError:
+            errs.append(f"portfolio passport has malformed issued_at={issued!r}")
 
     return PassportVerificationResult(
         valid=len(errs) == 0,

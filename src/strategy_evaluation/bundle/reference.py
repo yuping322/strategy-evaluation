@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -84,9 +84,23 @@ def load_reference_bundle(
             raise ValueError(
                 f"production_feeds_catalog.json root must be a JSON object, got {type(feeds_raw).__name__}"
             )
-        feeds = frozenset(str(x) for x in (feeds_raw.get("feeds") or []))
+        raw_feeds_list = feeds_raw.get("feeds")
+        if raw_feeds_list is None:
+            raw_feeds_list = []
+        elif not isinstance(raw_feeds_list, list):
+            raise ValueError(
+                f"production_feeds_catalog.json 'feeds' must be a JSON list, got {type(raw_feeds_list).__name__}"
+            )
+        feeds = frozenset(str(x) for x in raw_feeds_list)
     else:
-        feeds = frozenset(str(x) for x in (meta.get("production_feeds") or []))
+        raw_feeds_list = meta.get("production_feeds")
+        if raw_feeds_list is None:
+            raw_feeds_list = []
+        elif not isinstance(raw_feeds_list, list):
+            raise ValueError(
+                f"bundle_meta.json 'production_feeds' must be a JSON list, got {type(raw_feeds_list).__name__}"
+            )
+        feeds = frozenset(str(x) for x in raw_feeds_list)
 
     live_returns = _read_table(path, "live_engine_returns")
     pit_factors = _read_table(path, "pit_factors_5f")
@@ -95,13 +109,24 @@ def load_reference_bundle(
     ref_now = now or datetime.now(timezone.utc)
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=timezone.utc)
-    age_days = 0
-    if generated_raw:
-        gen_dt = datetime.fromisoformat(str(generated_raw).replace("Z", "+00:00"))
-        if gen_dt.tzinfo is None:
-            gen_dt = gen_dt.replace(tzinfo=timezone.utc)
-        age_days = max(0, (ref_now - gen_dt).days)
-    is_stale = age_days > ttl_days
+    if generated_raw is not None and str(generated_raw).strip():
+        try:
+            gen_dt = datetime.fromisoformat(str(generated_raw).strip().replace("Z", "+00:00"))
+            if gen_dt.tzinfo is None:
+                gen_dt = gen_dt.replace(tzinfo=timezone.utc)
+            if gen_dt > ref_now + timedelta(days=1):
+                # Future-dated bundle timestamp cannot bypass staleness checks
+                age_days = ttl_days + 1
+                is_stale = True
+            else:
+                age_days = max(0, (ref_now - gen_dt).days)
+                is_stale = age_days > ttl_days
+        except ValueError:
+            age_days = ttl_days + 1
+            is_stale = True
+    else:
+        age_days = ttl_days + 1
+        is_stale = True
 
     return ReferenceBundle(
         bundle_dir=path,

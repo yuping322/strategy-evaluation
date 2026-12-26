@@ -23,7 +23,7 @@ import yaml
 from strategy_evaluation import __version__ as _PKG_VERSION
 from strategy_evaluation._normalize import is_finite_number, normalize_date_series
 from strategy_evaluation.contracts._json import loads_strict_json
-from strategy_evaluation.passport.schema import verify_strategy_passport
+from strategy_evaluation.passport.schema import _resolve_contained_path, verify_strategy_passport
 
 ALLOWED_APPROVAL_STATES = ("SHADOW", "PAPER", "ACTIVE")
 
@@ -67,11 +67,17 @@ def export_passports_for_fpe(
     known_at: datetime | None = None,
     verify_weights: bool = True,
     fail_on_invalid: bool = False,
+    allow_active_override: bool = False,
 ) -> FpeExportBundle:
     """Verify PASS strategy passports and emit FPE STRATEGY_BUDGET + STOCK_TARGET inputs."""
     if approval_state not in ALLOWED_APPROVAL_STATES:
         raise ValueError(
             f"approval_state={approval_state!r} not in allowed={ALLOWED_APPROVAL_STATES}"
+        )
+    if approval_state == "ACTIVE" and not allow_active_override:
+        raise ValueError(
+            "GOVERNANCE_BOUNDARY: strategy-evaluation never self-promotes to approval_state='ACTIVE'; "
+            "pass allow_active_override=True only under explicit governance sign-off"
         )
 
     p_dir = Path(passports_dir)
@@ -92,6 +98,7 @@ def export_passports_for_fpe(
     runtime_specs: dict[str, dict[str, Any]] = {}
     pnl_frames: list[pd.DataFrame] = []
     exported: list[str] = []
+    seen_exported_sids: set[str] = set()
     skipped: dict[str, list[str]] = {}
 
     for pp_path in passport_files:
@@ -108,6 +115,12 @@ def export_passports_for_fpe(
         if raw.get("schema_version") != "strategy_passport/1.0":
             continue  # ignore portfolio passports or unrelated json files
         sid = str(raw.get("strategy_id") or pp_path.stem)
+        if sid in seen_exported_sids:
+            dup_msg = f"duplicate strategy_id={sid!r} in {pp_path.name}"
+            if fail_on_invalid:
+                raise ValueError(f"Duplicate strategy passport {sid!r}: {dup_msg}")
+            skipped[f"{sid} ({pp_path.name})"] = [dup_msg]
+            continue
 
         ver = verify_strategy_passport(pp_path, verify_weights=verify_weights, now=ref_now)
         if not ver.valid:
@@ -147,11 +160,16 @@ def export_passports_for_fpe(
         # Load persisted standalone returns if available for STRATEGY_BUDGET RunBundle
         ret_path_raw = p_info.get("returns_path")
         if ret_path_raw:
-            r_path = Path(ret_path_raw)
-            if not r_path.is_absolute():
-                r_path = (pp_path.parent / r_path).resolve()
-            if r_path.exists():
-                rdf = pd.read_parquet(r_path)
+            r_path, r_err = _resolve_contained_path(pp_path.parent, str(ret_path_raw))
+            if r_err is None and r_path is not None and r_path.exists():
+                try:
+                    rdf = pd.read_parquet(r_path)
+                except Exception as exc:
+                    err_msg = f"unreadable returns parquet {r_path.name}: {exc}"
+                    if fail_on_invalid:
+                        raise ValueError(f"Invalid returns artifact for {sid!r}: {err_msg}") from exc
+                    skipped[sid] = [err_msg]
+                    continue
                 ret_col = (
                     "net_return_2x"
                     if ("2x" in str(scenario_id).lower() and "net_return_2x" in rdf.columns)
@@ -164,7 +182,7 @@ def export_passports_for_fpe(
                                 "strategy_id": sid,
                                 "strategy_version": version,
                                 "scenario_id": scenario_id,
-                                "trade_date": normalize_date_series(rdf["date"]),
+                                "trade_date": normalize_date_series(rdf["date"], coerce=True),
                                 "net_return": pd.to_numeric(rdf[ret_col], errors="coerce"),
                                 "known_at": known_at_iso,
                             }
@@ -193,7 +211,7 @@ def export_passports_for_fpe(
             "min_applicability": 0.0,
             "max_applicability": 1.0,
         }
-        if max_cap_cny is not None:
+        if max_cap_cny is not None and is_finite_number(max_cap_cny) and float(max_cap_cny) > 0.0:
             bounds["max_gross_capacity_cny"] = float(max_cap_cny)
 
         release_entry: dict[str, Any] = {
@@ -239,6 +257,7 @@ def export_passports_for_fpe(
                 "enabled": True,
             }
         )
+        seen_exported_sids.add(sid)
         exported.append(sid)
 
     if not exported:
@@ -290,7 +309,8 @@ def export_passports_for_fpe(
 
     if pnl_frames:
         pnl_all = pd.concat(pnl_frames, ignore_index=True)
-        pnl_all["trade_date"] = normalize_date_series(pnl_all["trade_date"])
+        pnl_all["trade_date"] = normalize_date_series(pnl_all["trade_date"], coerce=True)
+        pnl_all = pnl_all.dropna(subset=["trade_date"])
         pnl_all = pnl_all[pnl_all["net_return"].apply(is_finite_number)]
         pnl_all = pnl_all.drop_duplicates(subset=["trade_date", "strategy_id"], keep="last")
         # Align to common trading calendar across exported strategies so FPE RunBundle is immediately runnable

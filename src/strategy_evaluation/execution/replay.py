@@ -1,4 +1,4 @@
-"""True-PIT daily portfolio replay with A-share limit-up/down, suspension lock-in, risk caps, ADV20 & 50w/100w sizing."""
+"""True-PIT daily portfolio replay with A-share limit-up/down, suspension/missing-bar lock-in, risk caps, ADV20 & 50w/100w sizing."""
 
 from __future__ import annotations
 
@@ -7,10 +7,19 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from strategy_evaluation._normalize import normalize_date_index, normalize_date_series
+from strategy_evaluation._normalize import (
+    is_finite_number,
+    normalize_date_index,
+    normalize_date_series,
+    parse_bool_series,
+)
 from strategy_evaluation.contracts.protocol import normalize_signals_frame
 from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
-from strategy_evaluation.execution.sizing import size_target_portfolio
+from strategy_evaluation.execution.sizing import (
+    canonical_industry_bucket,
+    has_known_industries,
+    size_target_portfolio,
+)
 
 
 @dataclass(frozen=True)
@@ -26,8 +35,23 @@ class ReplayConfig:
     hold_days: int = 1
     carry_forward_weights: bool = False
     enforce_risk_caps: bool = True
+    execution_timing: str = "t_close_to_t1_vwap"
     benchmark_returns: pd.Series | None = field(default=None, compare=False, repr=False)
     benchmark_name: str = "EW_FullA"
+
+    def __post_init__(self) -> None:
+        for fname in ("commission_rate", "stamp_duty_rate", "slippage_bps", "min_adv20_cny", "high_price_exemption"):
+            val = getattr(self, fname)
+            if not is_finite_number(val) or float(val) < 0.0:
+                raise ValueError(f"ReplayConfig.{fname} must be finite >= 0, got {val!r}")
+        for cname in ("max_single_stock_weight", "max_industry_weight"):
+            val = getattr(self, cname)
+            if not is_finite_number(val) or not (0.0 < float(val) <= 1.0):
+                raise ValueError(f"ReplayConfig.{cname} must be finite in (0, 1], got {val!r}")
+        for iname in ("tranche_divisor", "hold_days"):
+            val = getattr(self, iname)
+            if not is_finite_number(val) or int(float(val)) != float(val) or int(float(val)) < 1:
+                raise ValueError(f"ReplayConfig.{iname} must be integer >= 1, got {val!r}")
 
 
 @dataclass
@@ -75,6 +99,14 @@ class ReplayResult:
     blocked_buy_rate: float = 0.0
     locked_sell_rate: float = 0.0
     avg_net_return_per_trade_2x: float = 0.0
+    excess_cagr_next_open: float | None = None
+    panel_total_days: int = 0
+    panel_coverage_ratio: float = 1.0
+    max_realized_single_weight: float = 0.0
+    median_active_positions: float = 0.0
+    p10_fill_ratio_50w: float | None = None
+    eff_commission_rate_50w: float | None = None
+    excess_cagr_2x_50w: float | None = None
 
 
 def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
@@ -85,15 +117,19 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
     if md.duplicated(subset=["date", "symbol"]).any():
         raise ValueError("market_data contains duplicate (date, symbol) rows")
 
-    close_mat = md.pivot(index="date", columns="symbol", values="close").sort_index()
-    close_mat = close_mat.replace([np.inf, -np.inf], np.nan)
-    close_mat = close_mat.where(close_mat > 0.0).ffill()
+    for _px_col in ("close", "open", "vwap", "raw_close"):
+        if _px_col in md.columns:
+            md[_px_col] = pd.to_numeric(md[_px_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+
+    raw_close_piv = md.pivot(index="date", columns="symbol", values="close").sort_index()
+    present_mat = raw_close_piv.notna() & (raw_close_piv > 0.0)
+
+    close_mat = raw_close_piv.where(raw_close_piv > 0.0).ffill()
     raw_ret_close = close_mat.pct_change(fill_method=None)
     ret_close = raw_ret_close.fillna(0.0)
 
     if "open" in md.columns:
         open_mat = md.pivot(index="date", columns="symbol", values="open").reindex_like(close_mat)
-        open_mat = open_mat.replace([np.inf, -np.inf], np.nan)
         open_mat = open_mat.where(open_mat > 0.0).fillna(close_mat)
         ret_open = open_mat.pct_change(fill_method=None).fillna(0.0)
     else:
@@ -101,7 +137,6 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
 
     if "vwap" in md.columns:
         vwap_mat = md.pivot(index="date", columns="symbol", values="vwap").reindex_like(close_mat)
-        vwap_mat = vwap_mat.replace([np.inf, -np.inf], np.nan)
         vwap_mat = vwap_mat.where(vwap_mat > 0.0).fillna(close_mat)
         ret_vwap = vwap_mat.pct_change(fill_method=None).fillna(0.0)
     else:
@@ -110,18 +145,27 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
     def _bool_mat(col_name: str) -> pd.DataFrame | None:
         if col_name not in md.columns:
             return None
-        m = md.pivot(index="date", columns="symbol", values=col_name).reindex_like(close_mat)
-        return m.eq(True)
+        parsed = parse_bool_series(md[col_name])
+        tmp = pd.DataFrame({"date": md["date"], "symbol": md["symbol"], "_flag": parsed})
+        m = tmp.pivot(index="date", columns="symbol", values="_flag").reindex_like(close_mat)
+        return m.eq(True).fillna(False).astype(bool)
 
     susp_mat = _bool_mat("is_suspended")
+    # Missing/absent bars (suspended & omitted from daily table, pre-IPO, or delisted) are UNTRADABLE:
+    # prevent ghost trading at stale ffill() prices by merging (~present_mat) into susp_mat.
+    has_missing_bars = bool((~present_mat).to_numpy().any())
+    if has_missing_bars:
+        missing_mask = ~present_mat
+        susp_mat = missing_mask if susp_mat is None else (susp_mat | missing_mask)
+
     lup_mat = _bool_mat("is_limit_up")
     ldn_mat = _bool_mat("is_limit_down")
 
-    adv_mat = (
-        md.pivot(index="date", columns="symbol", values="adv20").reindex_like(close_mat)
-        if "adv20" in md.columns
-        else None
-    )
+    if "adv20" in md.columns:
+        adv_raw = md.pivot(index="date", columns="symbol", values="adv20").reindex_like(close_mat)
+        adv_mat = adv_raw.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    else:
+        adv_mat = None
 
     sizing_close_mat = (
         md.pivot(index="date", columns="symbol", values="raw_close")
@@ -137,6 +181,7 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
     if "industry" in md.columns:
         ind_map = (
             md.dropna(subset=["industry"])
+            .sort_values(["symbol", "date"])
             .drop_duplicates(subset=["symbol"], keep="last")
             .set_index("symbol")["industry"]
             .astype(str)
@@ -267,22 +312,26 @@ def _enforce_daily_risk_caps(
 
     Excess weight above caps is clipped to cash rather than silently ignored during daily replay,
     so concentrated bets cannot inflate backtested CAGR/Sharpe beyond declared risk caps.
+    When real industries exist in ``ind_map``, ``UNKNOWN`` is capped as its own bucket.
     """
     if w_mat.empty:
         return w_mat
     arr = w_mat.to_numpy(dtype=float, copy=True)
     changed = False
 
+    if np.any(arr < 0.0):
+        np.maximum(arr, 0.0, out=arr)
+        changed = True
+
     if max_single_stock_weight > 0.0 and np.any(arr > max_single_stock_weight + 1e-12):
         np.minimum(arr, max_single_stock_weight, out=arr)
         changed = True
 
-    if max_industry_weight > 0.0 and max_industry_weight < 1.0 and ind_map:
+    if max_industry_weight > 0.0 and max_industry_weight < 1.0 and has_known_industries(ind_map):
         ind_to_cols: dict[str, list[int]] = {}
         for j, sym in enumerate(w_mat.columns):
-            ind = ind_map.get(str(sym), "UNKNOWN")
-            if ind and ind != "UNKNOWN":
-                ind_to_cols.setdefault(ind, []).append(j)
+            ind = canonical_industry_bucket(ind_map.get(str(sym)))
+            ind_to_cols.setdefault(ind, []).append(j)
         for col_idx in ind_to_cols.values():
             if len(col_idx) <= 1 and max_single_stock_weight <= max_industry_weight:
                 continue
@@ -292,6 +341,13 @@ def _enforce_daily_risk_caps(
                 scale = max_industry_weight / ind_sum[over]
                 arr[np.ix_(over, col_idx)] *= scale[:, None]
                 changed = True
+
+    # Strict long-only no-leverage guard: daily gross weight must never exceed 1.0
+    row_sum = arr.sum(axis=1)
+    over_gross = row_sum > 1.0 + 1e-12
+    if np.any(over_gross):
+        arr[over_gross] /= row_sum[over_gross, None]
+        changed = True
 
     if not changed:
         return w_mat
@@ -379,6 +435,7 @@ def run_strategy_replay(
     w_df = normalize_signals_frame(weights_df)
     w_df["date"] = normalize_date_series(w_df["date"])
     w_df["symbol"] = w_df["symbol"].astype(str)
+    w_df["weight"] = pd.to_numeric(w_df["weight"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
     w_raw_mat = (
         w_df.pivot_table(index="date", columns="symbol", values="weight", aggfunc="sum")
         .reindex(index=close_mat.index, columns=close_mat.columns)
@@ -422,6 +479,8 @@ def run_strategy_replay(
     # Strict causal execution: trade at day t VWAP/open earns day t -> t+1 return (prev_w earns ret[t])
     gross_vwap = (prev_w * ret_vwap).sum(axis=1)
     gross_open = (prev_w * ret_open).sum(axis=1)
+    use_open_primary = str(cfg.execution_timing or "").strip().lower() == "t_close_to_t1_open"
+    gross_primary = gross_open if use_open_primary else gross_vwap
 
     daily_gross = held_w.sum(axis=1)
     active_mask = daily_gross > 1e-6
@@ -431,15 +490,24 @@ def run_strategy_replay(
     else:
         sl = slice(None, None)
 
-    r_1x = (gross_vwap - cost_1x).loc[sl]
-    r_2x = (gross_vwap - cost_2x).loc[sl]
+    r_1x = (gross_primary - cost_1x).loc[sl]
+    r_2x = (gross_primary - cost_2x).loc[sl]
     r_open = (gross_open - cost_1x).loc[sl]
 
     # Dynamic benchmark selection (explicit benchmark_returns overrides EW_FullA fallback)
     if cfg.benchmark_returns is not None and len(cfg.benchmark_returns) > 0:
-        b_ser = pd.Series(cfg.benchmark_returns).copy()
+        b_ser = pd.to_numeric(pd.Series(cfg.benchmark_returns), errors="coerce").replace([np.inf, -np.inf], np.nan)
         b_ser.index = normalize_date_index(b_ser.index)
         b_ser = b_ser[~b_ser.index.duplicated(keep="last")]
+        valid_b_idx = b_ser.dropna().index
+        if len(r_1x) >= 20:
+            overlap_days = int(r_1x.index.isin(valid_b_idx).sum())
+            overlap_ratio = overlap_days / len(r_1x)
+            if overlap_days < 10 or overlap_ratio < 0.50:
+                raise ValueError(
+                    f"BENCHMARK_DATE_MISALIGNMENT: benchmark_returns overlaps only "
+                    f"{overlap_days}/{len(r_1x)} ({overlap_ratio:.1%}) replay trading days"
+                )
         bench = b_ser.reindex(r_1x.index).fillna(0.0)
         bench_name = cfg.benchmark_name if cfg.benchmark_name != "EW_FullA" else (str(b_ser.name) if b_ser.name else "CustomBenchmark")
     else:
@@ -464,15 +532,25 @@ def run_strategy_replay(
     # ADV20 liquidity share audit if adv20 present
     illiquid_share = 0.0
     if panel.adv_mat is not None:
-        illiq_mask = panel.adv_mat.notna() & (panel.adv_mat < cfg.min_adv20_cny)
+        # Fail-closed: missing/NaN ADV20 is treated as illiquid rather than infinitely liquid
+        illiq_mask = panel.adv_mat.isna() | (panel.adv_mat < cfg.min_adv20_cny)
         tot_w = float(held_w.loc[sl].sum().sum())
         if tot_w > 0.0:
             illiquid_share = float((held_w.loc[sl] * illiq_mask.loc[sl]).sum().sum() / tot_w)
 
-    # Sample up to 12 evenly spaced rebalance dates for exact 50w / 100w lot-sizing audit.
-    # For overlapping multi-tranche cohorts (hold_days > 1, not carry_forward), size each raw
-    # rebalance tranche directly so tranche_divisor is not applied twice on averaged cohort weights.
-    if int(cfg.hold_days) > 1 and not bool(cfg.carry_forward_weights) and int(cfg.tranche_divisor) > 1:
+    # Sample up to 24 evenly spaced rebalance dates PLUS the worst-fragmentation (max-positions) date
+    # for exact 50w / 100w lot-sizing & 5-RMB min-commission audit.
+    eff_sizing_td = int(cfg.tranche_divisor)
+    if int(cfg.hold_days) > 1 and not bool(cfg.carry_forward_weights):
+        sig_mask_raw = (w_raw_mat.abs().sum(axis=1) > 1e-12).to_numpy()
+        n_d_raw = len(sig_mask_raw)
+        tranche_cnt = np.zeros(n_d_raw, dtype=float)
+        h_raw = int(cfg.hold_days)
+        for t_s in np.flatnonzero(sig_mask_raw):
+            tranche_cnt[t_s : min(n_d_raw, t_s + h_raw)] += 1.0
+        nz_tr = tranche_cnt[tranche_cnt > 0.0]
+        avg_tranches = float(np.mean(nz_tr)) if len(nz_tr) > 0 else 1.0
+        eff_sizing_td = max(int(cfg.tranche_divisor), int(round(avg_tranches)))
         sizing_src = (
             _enforce_daily_risk_caps(
                 w_raw_mat,
@@ -485,10 +563,14 @@ def run_strategy_replay(
         )
     else:
         sizing_src = w_mat
+
     rebal_dates = sizing_src.index[sizing_src.sum(axis=1) > 0.0]
-    if len(rebal_dates) > 12:
-        idx = np.linspace(0, len(rebal_dates) - 1, 12, dtype=int)
-        sample_dates = rebal_dates[idx]
+    if len(rebal_dates) > 24:
+        idx = set(np.linspace(0, len(rebal_dates) - 1, 24, dtype=int).tolist())
+        # Always include the most fragmented (highest position count) rebalance date
+        pos_cnts = (sizing_src.loc[rebal_dates] > 1e-12).sum(axis=1).to_numpy()
+        idx.add(int(np.argmax(pos_cnts)))
+        sample_dates = rebal_dates[sorted(idx)]
     else:
         sample_dates = rebal_dates
 
@@ -497,6 +579,7 @@ def run_strategy_replay(
 
     fill_50w_list: list[float] = []
     fill_100w_list: list[float] = []
+    eff_comm_50w_list: list[float] = []
     lot_small_non_high = 0
     total_orders_50w = 0
 
@@ -511,7 +594,7 @@ def run_strategy_replay(
             tw,
             px_row,
             ind_map,
-            tranche_divisor=cfg.tranche_divisor,
+            tranche_divisor=eff_sizing_td,
             max_single_stock_weight=cfg.max_single_stock_weight,
             max_industry_weight=cfg.max_industry_weight,
             commission_rate=cfg.commission_rate,
@@ -521,13 +604,15 @@ def run_strategy_replay(
             tw,
             px_row,
             ind_map,
-            tranche_divisor=cfg.tranche_divisor,
+            tranche_divisor=eff_sizing_td,
             max_single_stock_weight=cfg.max_single_stock_weight,
             max_industry_weight=cfg.max_industry_weight,
             commission_rate=cfg.commission_rate,
         )
         fill_50w_list.append(res_50.fill_ratio)
         fill_100w_list.append(res_100.fill_ratio)
+        if res_50.invested_notional > 0.0:
+            eff_comm_50w_list.append(res_50.total_commission / res_50.invested_notional)
         total_orders_50w += len(tw)
         for sym, reason in res_50.rejections.items():
             if reason == "LOT_TOO_SMALL" and float(px_row.get(sym, 0.0)) < cfg.high_price_exemption:
@@ -535,11 +620,34 @@ def run_strategy_replay(
 
     fill_50w = float(np.mean(fill_50w_list)) if fill_50w_list else 0.0
     fill_100w = float(np.mean(fill_100w_list)) if fill_100w_list else 0.0
+    p10_fill_50w = float(np.percentile(fill_50w_list, 10)) if fill_50w_list else 0.0
+    eff_comm_50w = float(np.mean(eff_comm_50w_list)) if eff_comm_50w_list else cfg.commission_rate
     non_high_rate = (lot_small_non_high / total_orders_50w) if total_orders_50w > 0 else 0.0
+
+    # Realized 50w 2x-friction excess CAGR accounting for A-share 5 RMB minimum commission floor
+    comm_50w = max(cfg.commission_rate, eff_comm_50w)
+    cost_1x_50w = buy_to * (comm_50w + slip) + sell_to * (comm_50w + cfg.stamp_duty_rate + slip)
+    r_2x_50w = (gross_primary - 2.0 * cost_1x_50w).loc[sl]
+    ex_cagr_2x_50w = _cagr(r_2x_50w - bench)
 
     cagr_1x = _cagr(r_1x)
     cagr_open = _cagr(r_open)
+    ex_open = r_open - bench
+    excess_cagr_open = _cagr(ex_open)
     open_decay = max(0.0, (cagr_1x - cagr_open) / abs(cagr_1x)) if cagr_1x > 1e-6 else 0.0
+
+    panel_total_days = int(len(close_mat.index))
+    panel_cov_ratio = float(total_days / max(panel_total_days, 1)) if panel_total_days > 0 else 1.0
+
+    held_sl = held_w.loc[sl]
+    active_rows = held_sl.loc[daily_gross.loc[sl] > 1e-6]
+    if not active_rows.empty:
+        max_realized_sw = float(active_rows.to_numpy(dtype=float).max())
+        pos_counts = (active_rows.to_numpy(dtype=float) > 1e-6).sum(axis=1)
+        med_positions = float(np.median(pos_counts))
+    else:
+        max_realized_sw = 0.0
+        med_positions = 0.0
 
     return ReplayResult(
         daily_returns_1x=r_1x,
@@ -568,4 +676,12 @@ def run_strategy_replay(
         blocked_buy_rate=float(blocked_buy_rate),
         locked_sell_rate=float(locked_sell_rate),
         avg_net_return_per_trade_2x=float(avg_net_ret_per_trade_2x),
+        excess_cagr_next_open=float(excess_cagr_open),
+        panel_total_days=panel_total_days,
+        panel_coverage_ratio=panel_cov_ratio,
+        max_realized_single_weight=max_realized_sw,
+        median_active_positions=med_positions,
+        p10_fill_ratio_50w=p10_fill_50w,
+        eff_commission_rate_50w=eff_comm_50w,
+        excess_cagr_2x_50w=ex_cagr_2x_50w,
     )

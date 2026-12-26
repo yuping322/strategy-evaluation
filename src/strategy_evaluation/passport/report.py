@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from strategy_evaluation._normalize import finite_float_or
 from strategy_evaluation.passport.schema import PortfolioPassport, StrategyPassport
 
 
@@ -11,10 +12,10 @@ def render_strategy_passport_md(passport: StrategyPassport) -> str:
         "",
         f"- **Verdict**: `{passport.verdict}` (mode=`{passport.mode}`, track=`{passport.track}`)",
         f"- **Orthogonality Scope**: `{passport.orthogonality_scope}`",
-        f"- **Logic SHA-256**: `{passport.logic_sha256[:16]}`",
+        f"- **Logic SHA-256**: `{str(passport.logic_sha256 or '')[:16]}`",
         f"- **Bundle Version**: `{passport.bundle_version}` | **Trial Count**: `{passport.trial_count}`",
-        f"- **Approved Presets**: `{list(passport.approved_presets)}`",
-        f"- **Recommended Weight Range**: `{list(passport.recommended_weight_range)}`",
+        f"- **Approved Presets**: `{list(passport.approved_presets or [])}`",
+        f"- **Recommended Weight Range**: `{list(passport.recommended_weight_range or [])}`",
         f"- **Valid Window**: `{passport.issued_at}` -> `{passport.expires_at}`",
         "",
         "## Per-Preset Summary",
@@ -22,12 +23,13 @@ def render_strategy_passport_md(passport: StrategyPassport) -> str:
         "| Preset | Passed | 50w Fill | 100w Fill | 2x ExCAGR | AnnTO | PBO | MaxCorr | ΔSharpe |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for pname, info in passport.preset_results.items():
+    for pname, raw_info in (passport.preset_results or {}).items():
+        info = raw_info if isinstance(raw_info, dict) else {}
         lines.append(
-            f"| `{pname}` | `{info['passed']}` | {info['fill_ratio_50w']:.2%} | "
-            f"{info['fill_ratio_100w']:.2%} | {info['excess_cagr_2x']:.2%} | "
-            f"{info['ann_turnover_1way']:.2f}x | {info['pbo_cscv']:.3f} | "
-            f"{info['max_corr']:.3f} | {info['delta_sharpe_full']:+.3f} |"
+            f"| `{pname}` | `{bool(info.get('passed', False))}` | {finite_float_or(info.get('fill_ratio_50w'), 0.0):.2%} | "
+            f"{finite_float_or(info.get('fill_ratio_100w'), 0.0):.2%} | {finite_float_or(info.get('excess_cagr_2x'), 0.0):.2%} | "
+            f"{finite_float_or(info.get('ann_turnover_1way'), 0.0):.2f}x | {finite_float_or(info.get('pbo_cscv'), 0.0):.3f} | "
+            f"{finite_float_or(info.get('max_corr'), 0.0):.3f} | {finite_float_or(info.get('delta_sharpe_full'), 0.0):+.3f} |"
         )
     if passport.reasons:
         lines.extend(["", "## Hard Rejection Reasons", ""])
@@ -43,20 +45,22 @@ def render_portfolio_passport_md(passport: PortfolioPassport) -> str:
         f"# Portfolio Admission Passport: `{passport.portfolio_id}`",
         "",
         f"- **Verdict**: `{passport.verdict}` | **Trial Count**: `{passport.trial_count}`",
-        f"- **Netting Policy**: `{passport.netting_policy}` | **Netting Savings**: `{passport.netting_savings_ratio:.1%}`",
-        f"- **50w / 100w Netted Fill**: `{passport.fill_ratio_50w:.2%}` / `{passport.fill_ratio_100w:.2%}`",
-        f"- **2x Friction Excess CAGR**: `{passport.excess_cagr_2x:.2%}`",
-        f"- **ΔSharpe (Full / FPE)**: `{passport.delta_sharpe_full:+.3f}` / `{passport.delta_sharpe_fpe:+.3f}`",
-        f"- **ΔMDD (Full)**: `{passport.delta_mdd_full:+.2%}`",
+        f"- **Netting Policy**: `{passport.netting_policy}` | **Netting Savings**: `{finite_float_or(passport.netting_savings_ratio, 0.0):.1%}`",
+        f"- **50w / 100w Netted Fill**: `{finite_float_or(passport.fill_ratio_50w, 0.0):.2%}` / `{finite_float_or(passport.fill_ratio_100w, 0.0):.2%}`",
+        f"- **2x Friction Excess CAGR**: `{finite_float_or(passport.excess_cagr_2x, 0.0):.2%}`",
+        f"- **ΔSharpe (Full / FPE)**: `{finite_float_or(passport.delta_sharpe_full, 0.0):+.3f}` / `{finite_float_or(passport.delta_sharpe_fpe, 0.0):+.3f}`",
+        f"- **ΔMDD (Full)**: `{finite_float_or(passport.delta_mdd_full, 0.0):+.2%}`",
         "",
         "## Sleeves",
         "",
         "| Strategy | Preset | Weight | Weights SHA-256 |",
         "| --- | --- | --- | --- |",
     ]
-    for sl in passport.sleeves:
+    for raw_sl in (passport.sleeves or []):
+        sl = raw_sl if isinstance(raw_sl, dict) else {}
         lines.append(
-            f"| `{sl['strategy_id']}` | `{sl['preset']}` | {sl['weight']:.2%} | `{str(sl['weights_sha256'])[:12]}` |"
+            f"| `{sl.get('strategy_id', '')}` | `{sl.get('preset', '')}` | "
+            f"{finite_float_or(sl.get('weight'), 0.0):.2%} | `{str(sl.get('weights_sha256', ''))[:12]}` |"
         )
     if passport.reasons:
         lines.extend(["", "## Rejection Reasons", ""])

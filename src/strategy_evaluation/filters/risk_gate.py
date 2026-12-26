@@ -10,7 +10,6 @@ and excludes the worst ``drop_frac`` tail with optional hysteresis ``buffer_frac
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +18,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from strategy_evaluation._normalize import normalize_date_series
 from strategy_evaluation.contracts.factor_manifest import (
     ALLOWED_ROUTES,
     AdmittedFactorEntry,
@@ -235,52 +235,14 @@ class RiskGateResult:
 
 
 def _normalize_dt_index(idx: pd.Index | pd.Series, *, name: str) -> pd.DatetimeIndex:
-    """Parse dates (including Tushare YYYYMMDD ints/strings, mixed strings & tz-aware) to tz-naive midnight."""
+    """Parse dates (including Tushare YYYYMMDD ints/floats/strings, mixed strings & tz-aware) to tz-naive midnight."""
     if len(idx) == 0:
         return pd.DatetimeIndex([])
-    if pd.api.types.is_datetime64_any_dtype(idx):
-        dt_idx = pd.DatetimeIndex(pd.to_datetime(idx, errors="coerce"))
-    else:
-        s_raw = pd.Series(idx)
-        if pd.api.types.is_integer_dtype(s_raw.dtype):
-            s_str = s_raw.astype(str).str.strip()
-            if bool((s_str.str.len() == 8).all()) and bool(s_str.str.isdigit().all()):
-                dt_idx = pd.DatetimeIndex(pd.to_datetime(s_str, format="%Y%m%d", errors="coerce"))
-            else:
-                raise ValueError(
-                    f"{name} contains integer dates not in YYYYMMDD format: {s_raw.iloc[:3].tolist()!r}"
-                )
-        else:
-            s_str = s_raw.astype(str).str.strip()
-            if bool((s_str.str.len() == 8).all()) and bool(s_str.str.isdigit().all()):
-                dt_idx = pd.DatetimeIndex(pd.to_datetime(s_str, format="%Y%m%d", errors="coerce"))
-            else:
-                # Use stripped string view so mixed YYYYMMDD ints + ISO strings never parse as epoch ns
-                s_clean = s_raw.map(lambda v: np.nan if pd.isna(v) else str(v).strip())
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", FutureWarning)
-                    parsed = pd.to_datetime(s_clean, format="ISO8601", errors="coerce")
-                if parsed.isna().any() and not s_raw.isna().all():
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", FutureWarning)
-                        parsed = pd.to_datetime(s_clean, format="mixed", errors="coerce")
-                if pd.api.types.is_object_dtype(parsed.dtype):
-                    # Mixed timezone offsets: strip each timestamp's tz locally (matching uniform-tz behavior)
-                    parsed = pd.to_datetime(
-                        parsed.map(
-                            lambda v: pd.NaT
-                            if pd.isna(v)
-                            else (v.replace(tzinfo=None) if hasattr(v, "replace") else v)
-                        ),
-                        errors="coerce",
-                    )
-                dt_idx = pd.DatetimeIndex(parsed)
-
+    dt_ser = normalize_date_series(pd.Series(idx), coerce=True)
+    dt_idx = pd.DatetimeIndex(dt_ser)
     if dt_idx.isna().any():
         raise ValueError(f"{name} contains unparseable/NaT date values")
-    if dt_idx.tz is not None:
-        dt_idx = dt_idx.tz_localize(None)
-    return dt_idx.normalize().as_unit("ns")
+    return dt_idx
 
 
 def _to_float64_array(df: pd.DataFrame, *, name: str = "panel") -> np.ndarray:

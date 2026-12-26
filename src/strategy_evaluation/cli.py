@@ -10,7 +10,11 @@ from pathlib import Path
 
 import pandas as pd
 
-from strategy_evaluation._normalize import normalize_date_series
+from strategy_evaluation._normalize import (
+    normalize_date_series,
+    normalize_scalar_timestamp,
+    sanitize_json_value,
+)
 from strategy_evaluation.bridge.fpe_export import export_passports_for_fpe
 from strategy_evaluation.bundle.reference import load_reference_bundle
 from strategy_evaluation.contracts.card import load_strategy_card
@@ -45,10 +49,10 @@ def _load_market_data_from_args(args: argparse.Namespace) -> pd.DataFrame:
         if (start_d or end_d) and "date" in df.columns:
             dt = normalize_date_series(df["date"])
             if start_d:
-                df = df[dt >= pd.Timestamp(start_d)]
+                df = df[dt >= normalize_scalar_timestamp(start_d)]
                 dt = normalize_date_series(df["date"])
             if end_d:
-                df = df[dt <= pd.Timestamp(end_d)]
+                df = df[dt <= normalize_scalar_timestamp(end_d)]
             df = df.reset_index(drop=True)
         return df
     resolved_qdata = resolve_qdata_root(getattr(args, "qdata_root", None))
@@ -67,9 +71,10 @@ def _load_market_data_from_args(args: argparse.Namespace) -> pd.DataFrame:
 def _load_benchmark_from_args(
     args: argparse.Namespace, default_benchmark: str | None = None
 ) -> tuple[pd.Series | None, str | None]:
-    bench_code = getattr(args, "benchmark", None) or default_benchmark
+    raw_bench = getattr(args, "benchmark", None) or default_benchmark
+    bench_code = str(raw_bench).strip() if raw_bench is not None else ""
     if not bench_code or getattr(args, "market_data", None):
-        return None, bench_code
+        return None, (bench_code or None)
     resolved_qdata = resolve_qdata_root(getattr(args, "qdata_root", None))
     if not resolved_qdata:
         return None, bench_code
@@ -146,6 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fpe.add_argument("--scenario-id", default="se_1x", help="Scenario ID for exported standalone PnL.")
     p_fpe.add_argument("--approval-state", default="PAPER", choices=("SHADOW", "PAPER", "ACTIVE"))
     p_fpe.add_argument("--fail-on-invalid", action="store_true")
+    p_fpe.add_argument("--allow-active-override", action="store_true", help="Explicit governance override for ACTIVE state.")
 
     p_ver = sub.add_parser("verify-passport", help="Verify strategy or portfolio passport integrity.")
     p_ver.add_argument("--passport", required=True, help="Path to *_passport.json.")
@@ -194,12 +200,15 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(
             json.dumps(
-                {
-                    "strategy_id": pp.strategy_id,
-                    "verdict": pp.verdict,
-                    "approved_presets": list(pp.approved_presets),
-                },
+                sanitize_json_value(
+                    {
+                        "strategy_id": pp.strategy_id,
+                        "verdict": pp.verdict,
+                        "approved_presets": list(pp.approved_presets),
+                    }
+                ),
                 ensure_ascii=False,
+                allow_nan=False,
             )
         )
         return 0 if pp.verdict in ("PASS", "PRELIMINARY") else 2
@@ -222,12 +231,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(
             json.dumps(
-                {
-                    "portfolio_id": pp.portfolio_id,
-                    "verdict": pp.verdict,
-                    "netting_savings_ratio": pp.netting_savings_ratio,
-                },
+                sanitize_json_value(
+                    {
+                        "portfolio_id": pp.portfolio_id,
+                        "verdict": pp.verdict,
+                        "netting_savings_ratio": pp.netting_savings_ratio,
+                    }
+                ),
                 ensure_ascii=False,
+                allow_nan=False,
             )
         )
         return 0 if pp.verdict == "PASS" else 2
@@ -239,15 +251,19 @@ def main(argv: list[str] | None = None) -> int:
             scenario_id=args.scenario_id,
             approval_state=args.approval_state,
             fail_on_invalid=args.fail_on_invalid,
+            allow_active_override=args.allow_active_override,
         )
         print(
             json.dumps(
-                {
-                    "output_dir": str(bundle_out.output_dir),
-                    "exported_strategies": list(bundle_out.exported_strategies),
-                    "skipped_strategies": bundle_out.skipped_strategies,
-                },
+                sanitize_json_value(
+                    {
+                        "output_dir": str(bundle_out.output_dir),
+                        "exported_strategies": list(bundle_out.exported_strategies),
+                        "skipped_strategies": bundle_out.skipped_strategies,
+                    }
+                ),
                 ensure_ascii=False,
+                allow_nan=False,
             )
         )
         return 0
@@ -258,7 +274,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.kind == "strategy"
             else verify_portfolio_passport(args.passport)
         )
-        print(json.dumps({"valid": res.valid, "verdict": res.verdict, "errors": list(res.errors)}, ensure_ascii=False))
+        print(
+            json.dumps(
+                sanitize_json_value({"valid": res.valid, "verdict": res.verdict, "errors": list(res.errors)}),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+        )
         return 0 if res.valid else 2
 
     return 1

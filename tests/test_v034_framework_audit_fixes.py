@@ -495,7 +495,7 @@ def test_portfolio_runner_expands_sparse_sleeves_and_rejects_negative_weights(
                 out.append({"date": d, "symbol": sym, "weight": 0.05})
         return pd.DataFrame(out)
 
-    card = _make_card(strategy_id="sparse_sleeve", hold_days=20)
+    card = _make_card(strategy_id="sparse_sleeve", hold_days=20, max_portfolio_weight=1.0)
     p_dir = tmp_path / "passports"
     pp = evaluate_strategy(
         card=card,

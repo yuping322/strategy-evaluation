@@ -105,7 +105,12 @@ def validate_target_weights_frame(df: pd.DataFrame) -> tuple[pd.DataFrame, list[
     if out["date"].isna().any():
         errs.append("target weights contain invalid/NaT date values")
     out["symbol"] = out["symbol"].astype(str)
-    out["weight"] = pd.to_numeric(out["weight"], errors="coerce")
+    raw_w_col = out["weight"]
+    if pd.api.types.is_bool_dtype(raw_w_col) or raw_w_col.map(lambda v: isinstance(v, (bool, np.bool_))).any():
+        errs.append("target weights contain boolean values")
+        out["weight"] = np.nan
+    else:
+        out["weight"] = pd.to_numeric(raw_w_col, errors="coerce")
     if out["weight"].isna().any():
         errs.append("target weights contain NaN/non-numeric values")
     if np.isinf(out["weight"].fillna(0.0)).any():
@@ -131,9 +136,10 @@ def compute_weights_sha256(df: pd.DataFrame) -> str:
     norm = normalize_signals_frame(df).loc[:, ["date", "symbol", "weight"]].copy()
     norm["date"] = normalize_date_series(norm["date"]).dt.strftime("%Y-%m-%d")
     norm["symbol"] = norm["symbol"].astype(str)
-    norm["weight"] = norm["weight"].astype(float).round(8)
-    norm = norm.sort_values(["date", "symbol"]).reset_index(drop=True)
+    norm["weight"] = pd.to_numeric(norm["weight"], errors="coerce").round(8)
+    norm = norm.sort_values(["date", "symbol", "weight"], na_position="last").reset_index(drop=True)
     h = hashlib.sha256()
     for row in norm.itertuples(index=False, name=None):
-        h.update(f"{row[0]}|{row[1]}|{row[2]:.8f}\n".encode("utf-8"))
+        w_val = 0.0 if abs(float(row[2])) < 1e-12 else float(row[2])
+        h.update(f"{row[0]}|{row[1]}|{w_val:.8f}\n".encode("utf-8"))
     return h.hexdigest()

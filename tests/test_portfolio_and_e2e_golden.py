@@ -150,7 +150,7 @@ def test_e2e_portfolio_netting_and_preset_whitelist(
                 "overlap_policy": "weighted_sum",
             },
             "sleeves": [
-                {"strategy_id": "golden_alpha_v1", "preset": "compact_10", "weight": 0.50},
+                {"strategy_id": "golden_alpha_v1", "preset": "compact_10", "weight": 0.25},
                 {"strategy_id": "golden_beta_v1", "preset": "std_10", "weight": 0.50},
             ],
         },

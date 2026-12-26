@@ -26,6 +26,21 @@ class SizingResult:
     invested_notional: float
 
 
+def has_known_industries(industries: dict[str, str] | None) -> bool:
+    """True iff industry mapping contains at least one real (non-empty, non-UNKNOWN) industry label."""
+    if not industries:
+        return False
+    return any(bool(v) and str(v).strip().upper() != "UNKNOWN" for v in industries.values())
+
+
+def canonical_industry_bucket(raw: str | None) -> str:
+    """Normalize blank/missing industry strings into a single 'UNKNOWN' bucket."""
+    if raw is None:
+        return "UNKNOWN"
+    s = str(raw).strip()
+    return "UNKNOWN" if (not s or s.upper() == "UNKNOWN") else s
+
+
 def board_lot_rule(symbol: str) -> BoardLotRule:
     """Return A-share board lot rules: Mainboard 100/100, STAR 200/1, BSE 100/1."""
     sym = canonicalize_a_share_symbol(symbol)
@@ -75,29 +90,39 @@ def apply_weight_caps(
     max_single_stock_weight: float = 0.06,
     max_industry_weight: float = 0.20,
 ) -> dict[str, float]:
-    """Clip target weights to single-stock and industry caps without re-levering."""
+    """Clip target weights to single-stock and industry caps without re-levering.
+
+    When real industry labels are present in ``industries``, unmapped/``UNKNOWN`` symbols
+    are also capped as their own bucket at ``max_industry_weight`` so strategies cannot
+    bypass industry concentration limits via ``UNKNOWN`` stocks.
+    """
     clipped = {
         sym: min(max(0.0, float(w)), max_single_stock_weight)
         for sym, w in target_weights.items()
         if is_finite_number(w) and float(w) > 0.0
     }
-    if not industries or max_industry_weight >= 1.0:
-        return clipped
-
-    ind_totals: dict[str, float] = {}
-    for sym, w in clipped.items():
-        ind = industries.get(sym, "UNKNOWN")
-        if ind and ind != "UNKNOWN":
+    if not has_known_industries(industries) or max_industry_weight >= 1.0:
+        out = clipped
+    else:
+        assert industries is not None
+        ind_totals: dict[str, float] = {}
+        for sym, w in clipped.items():
+            ind = canonical_industry_bucket(industries.get(sym))
             ind_totals[ind] = ind_totals.get(ind, 0.0) + w
 
-    out: dict[str, float] = {}
-    for sym, w in clipped.items():
-        ind = industries.get(sym, "UNKNOWN")
-        tot = ind_totals.get(ind, 0.0) if (ind and ind != "UNKNOWN") else 0.0
-        if tot > max_industry_weight and tot > 0.0:
-            out[sym] = w * (max_industry_weight / tot)
-        else:
-            out[sym] = w
+        out = {}
+        for sym, w in clipped.items():
+            ind = canonical_industry_bucket(industries.get(sym))
+            tot = ind_totals.get(ind, 0.0)
+            if tot > max_industry_weight and tot > 0.0:
+                out[sym] = w * (max_industry_weight / tot)
+            else:
+                out[sym] = w
+
+    # Strict long-only no-leverage guard: gross weight must never exceed 1.0
+    total_w = sum(out.values())
+    if total_w > 1.0 + 1e-12:
+        out = {sym: w / total_w for sym, w in out.items()}
     return out
 
 
@@ -140,7 +165,8 @@ def size_target_portfolio(
         if tradable_mask is not None and not tradable_mask.get(sym, True):
             rejections[sym] = "UNTRADABLE"
             continue
-        px = float(prices.get(sym, float("nan")))
+        raw_px = prices.get(sym)
+        px = float(raw_px) if is_finite_number(raw_px) else float("nan")
         notional = deployable_cash * w
         qty, reason = round_buy_shares(sym, notional, px)
         if reason is not None:

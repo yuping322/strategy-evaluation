@@ -1,4 +1,4 @@
-"""Persistent JSONL TrialLedger to prevent silent trial-count resets in DSR/PBO."""
+"""Persistent JSONL TrialLedger to prevent silent trial-count resets and family-ID hopping in DSR/PBO."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from strategy_evaluation._normalize import finite_float_or, sanitize_json_value
 from strategy_evaluation.contracts._json import loads_strict_json
 
 
@@ -59,6 +60,15 @@ class TrialLedger:
                 continue
             if family_id is not None and raw.get("family_id") != family_id:
                 continue
+            raw_sr = raw.get("sharpe", 0.0)
+            try:
+                sr_val = 0.0 if (raw_sr is None or isinstance(raw_sr, bool)) else float(raw_sr)
+                if not math.isfinite(sr_val):
+                    sr_val = 0.0
+            except (TypeError, ValueError):
+                sr_val = 0.0
+            raw_meta = raw.get("meta")
+            meta_val = dict(raw_meta) if isinstance(raw_meta, dict) else {}
             out.append(
                 TrialRecord(
                     timestamp=str(raw.get("timestamp", "")),
@@ -67,14 +77,18 @@ class TrialLedger:
                     subject_id=str(raw.get("subject_id", "")),
                     preset_or_profile=str(raw.get("preset_or_profile", "")),
                     verdict=str(raw.get("verdict", "")),
-                    sharpe=float(raw.get("sharpe", 0.0)),
-                    meta=dict(raw.get("meta", {}) or {}),
+                    sharpe=sr_val,
+                    meta=meta_val,
                 )
             )
         return out
 
     def count_trials(self, *, scope: str, family_id: str) -> int:
         return len(self.load_records(scope=scope, family_id=family_id))
+
+    def count_global_trials(self, *, scope: str) -> int:
+        """Count all historical trials in this scope across all family_ids (blocks family-ID hopping)."""
+        return len(self.load_records(scope=scope, family_id=None))
 
     def record(
         self,
@@ -95,9 +109,9 @@ class TrialLedger:
             subject_id=subject_id,
             preset_or_profile=preset_or_profile,
             verdict=verdict,
-            sharpe=float(sharpe) if (not isinstance(sharpe, bool) and math.isfinite(float(sharpe))) else 0.0,
-            meta=dict(meta or {}),
+            sharpe=finite_float_or(sharpe, 0.0),
+            meta=sanitize_json_value(dict(meta or {})),
         )
         with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(asdict(rec), ensure_ascii=False, default=str) + "\n")
+            fh.write(json.dumps(asdict(rec), ensure_ascii=False, default=str, allow_nan=False) + "\n")
         return rec

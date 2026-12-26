@@ -12,7 +12,11 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from strategy_evaluation._normalize import is_finite_number, normalize_date_series
+from strategy_evaluation._normalize import (
+    finite_float_or,
+    is_finite_number,
+    normalize_date_series,
+)
 from strategy_evaluation.bundle.reference import ReferenceBundle
 from strategy_evaluation.contracts._json import loads_strict_json
 from strategy_evaluation.contracts.protocol import normalize_signals_frame
@@ -28,12 +32,14 @@ from strategy_evaluation.execution.replay import (
     prepare_market_panel,
     run_strategy_replay,
 )
+from strategy_evaluation.gates.gate3_overfit_alpha import _crisis_slice_mdds
 from strategy_evaluation.gates.gate4_orthogonality import run_gate4
 from strategy_evaluation.ledger.trial_ledger import TrialLedger
 from strategy_evaluation.passport.report import render_portfolio_passport_md
 from strategy_evaluation.passport.schema import (
     PORTFOLIO_PASSPORT_SCHEMA,
     PortfolioPassport,
+    _resolve_contained_path,
     verify_strategy_passport,
 )
 
@@ -61,8 +67,14 @@ def load_fpe_release_as_profile(
             continue
         raw_alloc = row.get("allocation", 0.0)
         if not is_finite_number(raw_alloc):
-            continue
+            raise ValueError(
+                f"FPE release contains non-finite allocation={raw_alloc!r} for strategy_id={row.get('strategy_id')!r}"
+            )
         alloc = float(raw_alloc)
+        if alloc < -1e-9:
+            raise ValueError(
+                f"FPE release contains negative allocation={alloc!r} for strategy_id={row.get('strategy_id')!r}"
+            )
         if alloc <= 1e-9:
             continue
         sid = str(row.get("strategy_id") or "")
@@ -70,9 +82,15 @@ def load_fpe_release_as_profile(
             continue
         preset = (preset_selection or {}).get(sid)
         if not preset:
-            pp_path = p_dir / f"{sid}_passport.json"
+            pp_path, pp_err = _resolve_contained_path(p_dir, f"{sid}_passport.json")
+            if pp_err is not None or pp_path is None:
+                raise ValueError(f"Invalid strategy_id={sid!r} in FPE release: {pp_err}")
             if pp_path.exists():
                 pp_raw = loads_strict_json(pp_path.read_text(encoding="utf-8"))
+                if not isinstance(pp_raw, dict):
+                    raise ValueError(
+                        f"Passport JSON root for {sid!r} must be an object, got {type(pp_raw).__name__}"
+                    )
                 approved = pp_raw.get("approved_presets") or []
                 preset = str(approved[0]) if approved else ""
             else:
@@ -99,6 +117,7 @@ def evaluate_portfolio(
     passport_ttl_days: int = 90,
     benchmark_returns: pd.Series | None = None,
     benchmark_name: str | None = None,
+    enforce_max_portfolio_weight: bool = True,
 ) -> PortfolioPassport:
     """Verify approved presets, run cross-strategy netting & issue PortfolioPassport + locked profile."""
     if fpe_release_path is not None:
@@ -121,8 +140,15 @@ def evaluate_portfolio(
         raise ValueError("evaluate_portfolio requires either profile_source or fpe_release_path")
 
     portfolio_id = str(profile.get("portfolio_id", "unnamed_portfolio"))
-    if "/" in portfolio_id or "\\" in portfolio_id or ".." in portfolio_id:
-        raise ValueError(f"portfolio_id contains forbidden path characters: {portfolio_id!r}")
+    if (
+        not portfolio_id.strip()
+        or portfolio_id.strip() == "."
+        or "/" in portfolio_id
+        or "\\" in portfolio_id
+        or ".." in portfolio_id
+        or "\x00" in portfolio_id
+    ):
+        raise ValueError(f"portfolio_id contains forbidden path characters or is blank: {portfolio_id!r}")
     overlay_cfg = profile.get("overlay") or {}
     if not isinstance(overlay_cfg, dict):
         raise ValueError(f"Portfolio overlay must be a mapping, got {type(overlay_cfg).__name__}")
@@ -148,8 +174,14 @@ def evaluate_portfolio(
     ledger = TrialLedger(ledger_path)
     trials_used = ledger.count_trials(scope="portfolio", family_id=portfolio_id) + 1
 
+    if (
+        not is_finite_number(passport_ttl_days)
+        or int(float(passport_ttl_days)) != float(passport_ttl_days)
+        or int(float(passport_ttl_days)) < 1
+    ):
+        raise ValueError(f"passport_ttl_days must be an integer >= 1, got {passport_ttl_days!r}")
     now_dt = datetime.now(timezone.utc)
-    exp_dt = now_dt + timedelta(days=passport_ttl_days)
+    exp_dt = now_dt + timedelta(days=int(passport_ttl_days))
 
     reasons: list[str] = []
     warnings: list[str] = []
@@ -192,8 +224,13 @@ def evaluate_portfolio(
         reasons.append(f"invalid sum of sleeve weights: {total_w:.4f} (must be in (0, 1])")
 
     verified_sleeves: list[tuple[str, str, float, Path, dict[str, Any]]] = []
+    sid_total_alloc: dict[str, float] = {}
+    sid_max_pw: dict[str, float] = {}
     for sid, preset, alloc in valid_sleeve_dicts:
-        pp_path = p_dir / f"{sid}_passport.json"
+        pp_path, pp_path_err = _resolve_contained_path(p_dir, f"{sid}_passport.json")
+        if pp_path_err is not None or pp_path is None:
+            reasons.append(f"invalid sleeve strategy_id={sid!r}: {pp_path_err}")
+            continue
         if not pp_path.exists():
             reasons.append(f"missing passport for sleeve strategy_id={sid!r}: {pp_path}")
             continue
@@ -204,6 +241,9 @@ def evaluate_portfolio(
             continue
 
         pp_raw = loads_strict_json(pp_path.read_text(encoding="utf-8"))
+        if not isinstance(pp_raw, dict):
+            reasons.append(f"[{sid}] Passport JSON root must be an object, got {type(pp_raw).__name__}")
+            continue
         approved = pp_raw.get("approved_presets") or []
         if preset not in approved:
             reasons.append(
@@ -213,15 +253,16 @@ def evaluate_portfolio(
             continue
 
         max_pw = pp_raw.get("max_portfolio_weight")
-        if max_pw is not None and alloc > float(max_pw) + 1e-6:
-            warnings.append(
-                f"WARN:SLEEVE_EXCEEDS_MAX_PORTFOLIO_WEIGHT ({sid}: {alloc:.2%} > {float(max_pw):.2%})"
-            )
+        sid_total_alloc[sid] = sid_total_alloc.get(sid, 0.0) + alloc
+        if max_pw is not None and is_finite_number(max_pw):
+            f_mpw = float(max_pw)
+            sid_max_pw[sid] = min(sid_max_pw[sid], f_mpw) if sid in sid_max_pw else f_mpw
 
         p_info = (pp_raw.get("preset_results") or {}).get(preset) or {}
-        w_path = Path(p_info["weights_path"])
-        if not w_path.is_absolute():
-            w_path = (pp_path.parent / w_path).resolve()
+        w_path, w_path_err = _resolve_contained_path(pp_path.parent, str(p_info["weights_path"]))
+        if w_path_err is not None or w_path is None:
+            reasons.append(f"[{sid}] {w_path_err}")
+            continue
         verified_sleeves.append((sid, preset, alloc, w_path, p_info))
         sleeve_meta.append(
             {
@@ -231,6 +272,16 @@ def evaluate_portfolio(
                 "weights_sha256": p_info["weights_sha256"],
             }
         )
+
+    # Enforce max_portfolio_weight on the AGGREGATE allocation per strategy_id across all presets
+    for sid_agg, tot_alloc in sid_total_alloc.items():
+        cap_pw = sid_max_pw.get(sid_agg)
+        if cap_pw is not None and tot_alloc > cap_pw + 1e-6:
+            msg = f"SLEEVE_EXCEEDS_MAX_PORTFOLIO_WEIGHT ({sid_agg}: {tot_alloc:.2%} > {cap_pw:.2%})"
+            if enforce_max_portfolio_weight:
+                reasons.append(msg)
+            else:
+                warnings.append(f"WARN:{msg}")
 
     if reasons:
         pp = PortfolioPassport(
@@ -312,12 +363,77 @@ def evaluate_portfolio(
         ),
     )
 
+    port_crisis = _crisis_slice_mdds(replay.daily_returns_1x)
+    _port_metrics: dict[str, object] = {
+        "fill_ratio_50w": replay.fill_ratio_50w,
+        "fill_ratio_100w": replay.fill_ratio_100w,
+        "excess_cagr_2x": replay.excess_cagr_2x,
+        "illiquid_weight_share": replay.illiquid_weight_share,
+        "blocked_buy_rate": replay.blocked_buy_rate,
+        "locked_sell_rate": replay.locked_sell_rate,
+        "cagr_1x": replay.cagr_1x,
+        "excess_cagr_1x": replay.excess_cagr_1x,
+        "next_open_decay_ratio": replay.next_open_decay_ratio,
+        "max_drawdown_1x": replay.max_drawdown_1x,
+        **{f"crisis_mdd.{k}": v for k, v in port_crisis.items()},
+    }
+    if replay.p10_fill_ratio_50w is not None:
+        _port_metrics["p10_fill_ratio_50w"] = replay.p10_fill_ratio_50w
+    if replay.excess_cagr_2x_50w is not None:
+        _port_metrics["excess_cagr_2x_50w"] = replay.excess_cagr_2x_50w
+    if replay.excess_cagr_next_open is not None:
+        _port_metrics["excess_cagr_next_open"] = replay.excess_cagr_next_open
+    bad_port = [k for k, v in _port_metrics.items() if not is_finite_number(v)]
+    if bad_port:
+        reasons.append(f"PORTFOLIO_NON_FINITE_METRIC: non-finite values in {bad_port}")
+
     if replay.fill_ratio_50w < 0.90:
         reasons.append(f"PORTFOLIO_50W_FILL_LOW: {replay.fill_ratio_50w:.3f} < 0.90")
+    if replay.p10_fill_ratio_50w is not None and replay.p10_fill_ratio_50w < 0.70:
+        reasons.append(f"PORTFOLIO_50W_TAIL_FILL_FAIL: p10_fill_ratio_50w={replay.p10_fill_ratio_50w:.3f} < 0.70")
     if replay.fill_ratio_100w < 0.90:
         reasons.append(f"PORTFOLIO_100W_FILL_LOW: {replay.fill_ratio_100w:.3f} < 0.90")
+    if not is_finite_number(replay.non_high_price_lot_too_small_rate):
+        reasons.append("PORTFOLIO_NON_FINITE_METRIC: non_high_price_lot_too_small_rate")
+    elif replay.non_high_price_lot_too_small_rate > 0.10:
+        reasons.append(
+            f"PORTFOLIO_LOT_TOO_SMALL: non-high-price rejection rate={replay.non_high_price_lot_too_small_rate:.2%} > 10%"
+        )
     if replay.excess_cagr_2x <= 0.0:
         reasons.append(f"PORTFOLIO_2X_COST_FAIL: excess_cagr_2x={replay.excess_cagr_2x:.4f} <= 0")
+    if replay.excess_cagr_2x_50w is not None and replay.excess_cagr_2x_50w <= 0.0:
+        eff_c = replay.eff_commission_rate_50w or 0.0
+        reasons.append(
+            f"PORTFOLIO_50W_MIN_COMM_FAIL: excess_cagr_2x_50w={replay.excess_cagr_2x_50w:.4f} <= 0 "
+            f"(eff_comm_50w={eff_c:.4%})"
+        )
+    if replay.illiquid_weight_share > 0.10:
+        reasons.append(
+            f"PORTFOLIO_ILLIQUID_WEIGHT_EXCEEDED: illiquid_adv20_share={replay.illiquid_weight_share:.1%} > 10%"
+        )
+    if replay.blocked_buy_rate > 0.15 or replay.locked_sell_rate > 0.15:
+        reasons.append(
+            f"PORTFOLIO_LIMIT_LOCK_FAIL: blocked_buy_rate={replay.blocked_buy_rate:.1%}, "
+            f"locked_sell_rate={replay.locked_sell_rate:.1%} > 15%"
+        )
+    if replay.cagr_1x > 0.02 and replay.next_open_decay_ratio > 0.25:
+        reasons.append(
+            f"PORTFOLIO_NEXT_OPEN_DECAY_EXCEEDED: decay={replay.next_open_decay_ratio:.1%} > 25%"
+        )
+    if replay.excess_cagr_next_open is not None and replay.excess_cagr_1x > 0.01 and replay.excess_cagr_next_open <= 0.0:
+        reasons.append(
+            f"PORTFOLIO_NEXT_OPEN_EXCESS_FAIL: excess_cagr_next_open={replay.excess_cagr_next_open:.4f} <= 0"
+        )
+    if port_crisis.get("2024Q1_microcap", 0.0) > 0.20:
+        reasons.append(f"PORTFOLIO_CRISIS_2024Q1_MDD_FAIL: mdd={port_crisis['2024Q1_microcap']:.1%} > 20%")
+    for bear_key in ("2018_bear", "2022_bear"):
+        bmdd = port_crisis.get(bear_key, 0.0)
+        if bmdd > 0.30:
+            reasons.append(f"PORTFOLIO_CRISIS_{bear_key.upper()}_MDD_FAIL: mdd={bmdd:.1%} > 30%")
+    if float(replay.max_drawdown_1x) > 0.45:
+        reasons.append(f"PORTFOLIO_MAX_DRAWDOWN_EXCEEDED: full_sample_mdd={replay.max_drawdown_1x:.1%} > 45%")
+    elif float(replay.max_drawdown_1x) > 0.35:
+        warnings.append(f"WARN:PORTFOLIO_HIGH_DRAWDOWN (mdd={replay.max_drawdown_1x:.1%} > 35%)")
 
     g4 = run_gate4(
         replay=replay,
@@ -341,15 +457,15 @@ def evaluate_portfolio(
             "cash_sweep_symbol": overlay.cash_sweep_symbol,
         },
         trial_count=trials_used,
-        unnetted_ann_turnover=netted.unnetted_ann_turnover,
-        netted_ann_turnover=netted.netted_ann_turnover,
-        netting_savings_ratio=netted.netting_savings_ratio,
-        fill_ratio_50w=replay.fill_ratio_50w,
-        fill_ratio_100w=replay.fill_ratio_100w,
-        excess_cagr_2x=replay.excess_cagr_2x,
-        delta_sharpe_full=g4.delta_sharpe_full,
-        delta_mdd_full=g4.delta_mdd_full,
-        delta_sharpe_fpe=g4.delta_sharpe_fpe,
+        unnetted_ann_turnover=finite_float_or(netted.unnetted_ann_turnover, 0.0),
+        netted_ann_turnover=finite_float_or(netted.netted_ann_turnover, 0.0),
+        netting_savings_ratio=finite_float_or(netted.netting_savings_ratio, 0.0),
+        fill_ratio_50w=finite_float_or(replay.fill_ratio_50w, 0.0),
+        fill_ratio_100w=finite_float_or(replay.fill_ratio_100w, 0.0),
+        excess_cagr_2x=finite_float_or(replay.excess_cagr_2x, 0.0),
+        delta_sharpe_full=finite_float_or(g4.delta_sharpe_full, 0.0),
+        delta_mdd_full=finite_float_or(g4.delta_mdd_full, 0.0),
+        delta_sharpe_fpe=finite_float_or(g4.delta_sharpe_fpe, 0.0),
         soft_warnings=tuple(dict.fromkeys(warnings)),
         reasons=tuple(reasons),
         issued_at=now_dt.isoformat(),

@@ -11,7 +11,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from strategy_evaluation._normalize import normalize_date_series, sanitize_filename_token
+from strategy_evaluation._normalize import (
+    finite_float_or,
+    is_finite_number,
+    normalize_date_series,
+    sanitize_filename_token,
+)
 from strategy_evaluation.bundle.reference import ReferenceBundle
 from strategy_evaluation.contracts.card import StrategyCard, compute_logic_sha256
 from strategy_evaluation.contracts.factor_manifest import FactorManifest
@@ -146,6 +151,12 @@ def evaluate_strategy(
         raise ValueError("Either market_data or prepared_panel must be provided")
     if mode == "entrypoint" and market_data is None:
         raise ValueError("entrypoint mode requires raw market_data DataFrame")
+    if (
+        not is_finite_number(passport_ttl_days)
+        or int(float(passport_ttl_days)) != float(passport_ttl_days)
+        or int(float(passport_ttl_days)) < 1
+    ):
+        raise ValueError(f"passport_ttl_days must be an integer >= 1, got {passport_ttl_days!r}")
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -156,6 +167,7 @@ def evaluate_strategy(
 
     ledger = TrialLedger(ledger_path)
     prior_trials = ledger.count_trials(scope="strategy", family_id=card.effective_family_id)
+    prior_global_trials = ledger.count_global_trials(scope="strategy")
     logic_sha = compute_logic_sha256(builder, card)
 
     card_errs = card.validate()
@@ -185,10 +197,14 @@ def evaluate_strategy(
             issued_at=now_dt.isoformat(),
             expires_at=exp_dt.isoformat(),
             version=card.version,
-            max_portfolio_weight=card.max_portfolio_weight,
+            max_portfolio_weight=finite_float_or(card.max_portfolio_weight, 0.0),
             qualified_functions=card.qualified_functions,
             implementation_form=card.implementation_form,
-            max_gross_capacity_cny=card.max_gross_capacity_cny,
+            max_gross_capacity_cny=(
+                float(card.max_gross_capacity_cny)
+                if is_finite_number(card.max_gross_capacity_cny)
+                else None
+            ),
             style_groups=card.style_groups,
             approved_horizons=card.approved_horizons,
         )
@@ -244,6 +260,7 @@ def evaluate_strategy(
             builder=builder,
             factor_manifest=factor_manifest,
             reference_bundle=reference_bundle,
+            valid_symbols=frozenset(str(c) for c in panel.close_mat.columns),
         )
         manifest_commit = manifest_commit or g1.manifest_commit
         all_warnings.extend(g1.soft_warnings)
@@ -315,6 +332,7 @@ def evaluate_strategy(
             )
         phase1_passed = []
 
+    batch_dsr_trials = max(prior_trials, prior_global_trials) + max(1, len(card.presets))
     for preset, norm_w, g1 in phase1_passed:
         trials_used += 1
         eff_hold_days, eff_carry_fwd = _resolve_replay_semantics(
@@ -330,6 +348,7 @@ def evaluate_strategy(
                 hold_days=eff_hold_days,
                 carry_forward_weights=eff_carry_fwd,
                 enforce_risk_caps=True,
+                execution_timing=card.execution_timing,
                 benchmark_returns=benchmark_returns,
                 benchmark_name=eff_bench_name,
             ),
@@ -338,7 +357,7 @@ def evaluate_strategy(
         g3 = run_gate3(
             replay=replay,
             pit_factors_5f=reference_bundle.pit_factors_5f if reference_bundle else None,
-            n_trials=trials_used,
+            n_trials=max(batch_dsr_trials, trials_used),
         )
         g4 = run_gate4(
             replay=replay,
@@ -384,19 +403,19 @@ def evaluate_strategy(
             passed=p_passed,
             weights_path=w_rel_path,
             weights_sha256=w_sha,
-            fill_ratio_50w=g2.fill_ratio_50w,
-            fill_ratio_100w=g2.fill_ratio_100w,
-            excess_cagr_2x=g2.excess_cagr_2x,
-            ann_turnover_1way=g2.ann_turnover_1way,
-            nw_alpha_ann=g3.nw_alpha_ann,
-            nw_tstat=g3.nw_tstat,
-            pbo_cscv=g3.pbo_cscv,
-            dsr=g3.dsr,
-            max_corr=g4.max_corr,
-            delta_sharpe_full=g4.delta_sharpe_full,
-            delta_mdd_full=g4.delta_mdd_full,
-            delta_sharpe_fpe=g4.delta_sharpe_fpe,
-            delta_sharpe_recent=g4.delta_sharpe_fpe,
+            fill_ratio_50w=finite_float_or(g2.fill_ratio_50w, 0.0),
+            fill_ratio_100w=finite_float_or(g2.fill_ratio_100w, 0.0),
+            excess_cagr_2x=finite_float_or(g2.excess_cagr_2x, 0.0),
+            ann_turnover_1way=finite_float_or(g2.ann_turnover_1way, 0.0),
+            nw_alpha_ann=finite_float_or(g3.nw_alpha_ann, 0.0),
+            nw_tstat=finite_float_or(g3.nw_tstat, 0.0),
+            pbo_cscv=finite_float_or(g3.pbo_cscv, 1.0),
+            dsr=finite_float_or(g3.dsr, 0.0),
+            max_corr=finite_float_or(g4.max_corr, 1.0),
+            delta_sharpe_full=finite_float_or(g4.delta_sharpe_full, 0.0),
+            delta_mdd_full=finite_float_or(g4.delta_mdd_full, 0.0),
+            delta_sharpe_fpe=finite_float_or(g4.delta_sharpe_fpe, 0.0),
+            delta_sharpe_recent=finite_float_or(g4.delta_sharpe_fpe, 0.0),
             reasons=tuple(p_reasons),
             soft_warnings=tuple(p_warnings),
             returns_path=r_rel_path,

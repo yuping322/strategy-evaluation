@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import pandas as pd
 
-from strategy_evaluation._normalize import normalize_date_series
+from strategy_evaluation._normalize import is_finite_number, normalize_date_series
 from strategy_evaluation.contracts.protocol import normalize_signals_frame
 from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
+from strategy_evaluation.execution.sizing import canonical_industry_bucket, has_known_industries
 
 ALLOWED_OVERLAP_POLICIES = ("weighted_sum", "max_cap")
 
@@ -60,6 +62,19 @@ def combine_sleeve_weights(
         raise ValueError(
             f"Invalid overlap_policy={ov.overlap_policy!r}; allowed={ALLOWED_OVERLAP_POLICIES}"
         )
+    if not is_finite_number(ov.max_single_stock_weight) or not (0.0 < float(ov.max_single_stock_weight) <= 1.0):
+        raise ValueError(
+            f"Invalid overlay.max_single_stock_weight={ov.max_single_stock_weight!r}; must be finite in (0, 1]"
+        )
+    if not is_finite_number(ov.max_industry_weight) or not (0.0 < float(ov.max_industry_weight) <= 1.0):
+        raise ValueError(
+            f"Invalid overlay.max_industry_weight={ov.max_industry_weight!r}; must be finite in (0, 1]"
+        )
+    for sl in sleeves:
+        if not is_finite_number(sl.weight) or float(sl.weight) <= 0.0:
+            raise ValueError(
+                f"Invalid sleeve weight={sl.weight!r} for strategy_id={sl.strategy_id!r}; must be finite > 0"
+            )
 
     wide_sleeves: list[tuple[float, pd.DataFrame]] = []
     all_dates: set[pd.Timestamp] = set()
@@ -67,7 +82,20 @@ def combine_sleeve_weights(
     for sl in sleeves:
         df = normalize_signals_frame(sl.weights_df)
         df["date"] = normalize_date_series(df["date"])
+        if df["date"].isna().any():
+            raise ValueError(f"Sleeve {sl.strategy_id!r} contains unparseable/NaT dates")
         df["symbol"] = df["symbol"].astype(str)
+        df["weight"] = pd.to_numeric(df["weight"], errors="coerce")
+        if not df.empty:
+            w_vals = df["weight"].to_numpy(dtype=float)
+            if not np.isfinite(w_vals).all():
+                raise ValueError(
+                    f"Sleeve {sl.strategy_id!r} contains non-finite or non-numeric weights"
+                )
+            if (w_vals < -1e-12).any():
+                raise ValueError(
+                    f"Sleeve {sl.strategy_id!r} contains negative (short) weights"
+                )
         w = df.pivot_table(index="date", columns="symbol", values="weight", aggfunc="sum").fillna(0.0)
         wide_sleeves.append((float(sl.weight), w))
         all_dates.update(w.index)
@@ -92,13 +120,13 @@ def combine_sleeve_weights(
     # Enforce portfolio-level single-stock cap
     combined = combined.clip(lower=0.0, upper=ov.max_single_stock_weight)
 
-    # Enforce portfolio-level industry cap (excluding synthetic UNKNOWN bucket)
+    # Enforce portfolio-level industry cap (including UNKNOWN bucket when real industries exist)
     ind_groups: dict[str, list[str]] = {}
-    if industries:
+    if has_known_industries(industries):
+        assert industries is not None
         for s in cols:
-            ind = industries.get(s, "UNKNOWN")
-            if ind and ind != "UNKNOWN":
-                ind_groups.setdefault(ind, []).append(s)
+            ind = canonical_industry_bucket(industries.get(s))
+            ind_groups.setdefault(ind, []).append(s)
         if ov.max_industry_weight < 1.0:
             for syms in ind_groups.values():
                 ind_sum = combined[syms].sum(axis=1)

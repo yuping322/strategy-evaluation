@@ -47,7 +47,7 @@ class FactorDependency:
 
     def validate(self) -> list[str]:
         errs: list[str] = []
-        if not self.factor_id or not isinstance(self.factor_id, str):
+        if not isinstance(self.factor_id, str) or not self.factor_id.strip():
             errs.append("factor_deps entry missing non-empty factor_id")
         if self.usage not in ALLOWED_FACTOR_USAGES:
             errs.append(
@@ -66,21 +66,24 @@ class PresetSpec:
 
     def validate(self, rebalance_type: str) -> list[str]:
         errs: list[str] = []
-        if not self.name or not isinstance(self.name, str):
+        if not isinstance(self.name, str) or not self.name.strip():
             errs.append("preset missing non-empty name")
-        elif "/" in self.name or "\\" in self.name or ".." in self.name:
+        elif "/" in self.name or "\\" in self.name or ".." in self.name or "\x00" in self.name:
             errs.append(f"preset[{self.name}] contains forbidden path characters")
-        if rebalance_type == "periodic":
-            td_ok = False
-            if self.tranche_divisor is not None and not isinstance(self.tranche_divisor, bool):
-                try:
-                    td_ok = int(self.tranche_divisor) >= 1
-                except (TypeError, ValueError):
-                    td_ok = False
+        if self.tranche_divisor is not None:
+            td_ok = (
+                is_finite_number(self.tranche_divisor)
+                and int(float(self.tranche_divisor)) == float(self.tranche_divisor)
+                and int(float(self.tranche_divisor)) >= 1
+            )
             if not td_ok:
                 errs.append(
-                    f"preset[{self.name}] periodic strategy requires tranche_divisor >= 1"
+                    f"preset[{self.name}] invalid tranche_divisor={self.tranche_divisor!r} (must be integer >= 1)"
                 )
+        elif rebalance_type == "periodic":
+            errs.append(
+                f"preset[{self.name}] periodic strategy requires tranche_divisor >= 1"
+            )
         return errs
 
 
@@ -116,9 +119,9 @@ class StrategyCard:
 
     def validate(self) -> list[str]:
         errs: list[str] = []
-        if not self.strategy_id or not isinstance(self.strategy_id, str):
+        if not isinstance(self.strategy_id, str) or not self.strategy_id.strip():
             errs.append("strategy_id must be a non-empty string")
-        elif "/" in self.strategy_id or "\\" in self.strategy_id or ".." in self.strategy_id:
+        elif "/" in self.strategy_id or "\\" in self.strategy_id or ".." in self.strategy_id or "\x00" in self.strategy_id:
             errs.append("strategy_id contains forbidden path characters")
         if self.track not in ALLOWED_TRACKS:
             errs.append(f"invalid track={self.track!r}; allowed={ALLOWED_TRACKS}")
@@ -172,7 +175,11 @@ class StrategyCard:
                 f"invalid implementation_form={self.implementation_form!r}; "
                 f"allowed={ALLOWED_IMPLEMENTATION_FORMS}"
             )
-        if isinstance(self.hold_days, bool) or int(self.hold_days) < 1:
+        if (
+            not is_finite_number(self.hold_days)
+            or int(float(self.hold_days)) != float(self.hold_days)
+            or int(float(self.hold_days)) < 1
+        ):
             errs.append("hold_days must be >= 1")
         if self.max_gross_capacity_cny is not None:
             if not is_finite_number(self.max_gross_capacity_cny) or float(self.max_gross_capacity_cny) <= 0.0:
@@ -194,21 +201,21 @@ class StrategyCard:
             "rebalance_type": self.rebalance_type,
             "execution_timing": self.execution_timing,
             "signal_semantics": self.signal_semantics,
-            "hold_days": int(self.hold_days),
+            "hold_days": int(float(self.hold_days)) if is_finite_number(self.hold_days) else 0,
             "benchmark": self.benchmark,
             "qualified_functions": list(self.qualified_functions),
             "implementation_form": self.implementation_form,
             "max_gross_capacity_cny": (
                 round(float(self.max_gross_capacity_cny), 2)
-                if self.max_gross_capacity_cny is not None
+                if is_finite_number(self.max_gross_capacity_cny)
                 else None
             ),
             "style_groups": sorted(self.style_groups),
             "approved_horizons": list(self.approved_horizons),
             "required_data_feeds": sorted(self.required_data_feeds),
-            "max_portfolio_weight": round(float(self.max_portfolio_weight), 6),
-            "max_single_stock_weight": round(float(self.max_single_stock_weight), 6),
-            "max_industry_weight": round(float(self.max_industry_weight), 6),
+            "max_portfolio_weight": round(float(self.max_portfolio_weight), 6) if is_finite_number(self.max_portfolio_weight) else None,
+            "max_single_stock_weight": round(float(self.max_single_stock_weight), 6) if is_finite_number(self.max_single_stock_weight) else None,
+            "max_industry_weight": round(float(self.max_industry_weight), 6) if is_finite_number(self.max_industry_weight) else None,
             "signal_origin": self.signal_origin,
             "factor_deps": [
                 {"factor_id": d.factor_id, "usage": d.usage}
@@ -301,12 +308,10 @@ def _infer_benchmark(raw: dict[str, Any], feeds: tuple[str, ...]) -> str:
 
 
 def _safe_weight(val: Any, default: float) -> float:
-    if not is_finite_number(val):
+    """Return default when val is None/non-finite; preserve out-of-range finite numbers for card.validate() to reject."""
+    if val is None or not is_finite_number(val):
         return default
-    fval = float(val)
-    if fval <= 0.0:
-        return default
-    return min(fval, 1.0)
+    return float(val)
 
 
 def _safe_int_opt(val: Any) -> int | None:
@@ -408,10 +413,15 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
     raw_hd = raw.get("hold_days")
     if raw_hd is None:
         raw_hd = sig_def.get("hold_days", params_blk.get("hold_days", 1))
-    try:
-        hold_days = max(1, int(raw_hd)) if raw_hd is not None else 1
-    except (TypeError, ValueError):
+    if raw_hd is None:
         hold_days = 1
+    elif isinstance(raw_hd, bool):
+        hold_days = 0
+    else:
+        try:
+            hold_days = int(raw_hd)
+        except (TypeError, ValueError):
+            hold_days = 0
 
     # Rebalance type
     rebalance_type = raw.get("rebalance_type")
@@ -493,15 +503,27 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
         description=description,
         hold_days=hold_days,
         benchmark=benchmark,
-        qualified_functions=tuple(str(x) for x in (raw.get("qualified_functions") or ["RETURN"])),
+        qualified_functions=(
+            (raw["qualified_functions"],)
+            if isinstance(raw.get("qualified_functions"), str)
+            else tuple(str(x) for x in (raw.get("qualified_functions") or ["RETURN"]))
+        ),
         implementation_form=str(raw.get("implementation_form", "STANDALONE")),
         max_gross_capacity_cny=(
             float(raw["max_gross_capacity_cny"])
             if is_finite_number(raw.get("max_gross_capacity_cny"))
             else (float("nan") if raw.get("max_gross_capacity_cny") is not None else None)
         ),
-        style_groups=tuple(str(x) for x in (raw.get("style_groups") or [])),
-        approved_horizons=tuple(str(x) for x in (raw.get("approved_horizons") or ["5D", "20D"])),
+        style_groups=(
+            (raw["style_groups"],)
+            if isinstance(raw.get("style_groups"), str)
+            else tuple(str(x) for x in (raw.get("style_groups") or []))
+        ),
+        approved_horizons=(
+            (raw["approved_horizons"],)
+            if isinstance(raw.get("approved_horizons"), str)
+            else tuple(str(x) for x in (raw.get("approved_horizons") or ["5D", "20D"]))
+        ),
         signal_semantics=signal_semantics,
         raw=raw,
     )
@@ -524,7 +546,7 @@ def _strip_docstrings(tree: ast.AST) -> ast.AST:
 def compute_logic_sha256(entrypoint_obj: Any | None, card: StrategyCard) -> str:
     """Compute AST-normalized source hash + canonical card JSON hash."""
     h = hashlib.sha256()
-    card_bytes = json.dumps(card.to_canonical_dict(), sort_keys=True, separators=(",", ":"), default=str).encode(
+    card_bytes = json.dumps(card.to_canonical_dict(), sort_keys=True, separators=(",", ":"), default=str, allow_nan=False).encode(
         "utf-8"
     )
     h.update(b"CARD:")

@@ -1,4 +1,4 @@
-"""Gate 3: 5F NW Pure Alpha, CSCV PBO, Skew/Kurt+NW DSR, Block-Permutation Placebo & Crisis Slices."""
+"""Gate 3: 5F NW Pure Alpha, CSCV PBO, Skew/Kurt+NW DSR, Block-Permutation Placebo, Outlier Jackpot, Multi-Horizon Decay & Crisis Slices."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import kurtosis, norm, skew
 
-from strategy_evaluation._normalize import normalize_date_index
+from strategy_evaluation._normalize import is_finite_number, normalize_date_index
 from strategy_evaluation.execution.replay import ReplayResult, _cum_return, _max_dd
 
 CRISIS_WINDOWS: dict[str, tuple[str, str]] = {
@@ -46,21 +46,34 @@ def _newey_west_alpha(
         f_num = factors_5f.select_dtypes(include=[np.number]).replace([np.inf, -np.inf], np.nan).copy()
         f_num.index = normalize_date_index(f_num.index)
         f_num = f_num[~f_num.index.duplicated(keep="last")]
+        # Drop all-NaN / sparse / constant factor columns so one broken column never nukes or halves alpha
+        valid_f_cols = [
+            c
+            for c in f_num.columns
+            if f_num[c].dropna().shape[0] >= 30 and float(f_num[c].dropna().std(ddof=1)) > 1e-12
+        ]
+        f_num = f_num[valid_f_cols] if valid_f_cols else pd.DataFrame(index=f_num.index)
         y = y.copy()
         y.index = normalize_date_index(y.index)
         y = y[~y.index.duplicated(keep="last")]
-        aligned = pd.concat([y.rename("y"), f_num], axis=1, join="inner").dropna() if not f_num.empty else pd.DataFrame()
+        aligned = (
+            pd.concat([y.rename("y"), f_num], axis=1, join="inner").dropna().sort_index()
+            if not f_num.empty
+            else pd.DataFrame()
+        )
         if len(aligned) >= 30:
             yv = aligned["y"].to_numpy(dtype=float)
             xv = aligned.drop(columns=["y"]).to_numpy(dtype=float)
             xmat = np.column_stack([np.ones(len(yv)), xv])
         else:
-            yv = y.to_numpy(dtype=float)
+            yv = y.sort_index().to_numpy(dtype=float)
             xmat = np.ones((len(yv), 1))
     else:
-        yv = y.to_numpy(dtype=float)
+        yv = y.sort_index().to_numpy(dtype=float)
         xmat = np.ones((len(yv), 1))
 
+    if len(yv) < 30 or float(np.std(yv, ddof=1)) <= 1e-12:
+        return 0.0, 0.0
     beta, *_ = np.linalg.lstsq(xmat, yv, rcond=None)
     resid = yv - xmat @ beta
     n = len(yv)
@@ -72,14 +85,20 @@ def _newey_west_alpha(
         g = (xmat[lag:] * resid[lag:, None]).T @ (xmat[:-lag] * resid[:-lag, None])
         s = s + w * (g + g.T)
     cov = xtx_inv @ s @ xtx_inv
-    se_alpha = float(np.sqrt(max(cov[0, 0], 1e-18)))
-    tstat = float(beta[0] / se_alpha) if se_alpha > 0 else 0.0
-    return float(beta[0] * 252.0), tstat
+    c00 = float(cov[0, 0])
+    b0 = float(beta[0])
+    if not np.isfinite(c00) or not np.isfinite(b0):
+        return 0.0, 0.0
+    se_alpha = float(np.sqrt(max(c00, 1e-18)))
+    tstat = float(b0 / se_alpha) if se_alpha > 0 else 0.0
+    if not np.isfinite(tstat):
+        return 0.0, 0.0
+    return float(b0 * 252.0), tstat
 
 
 def _cscv_pbo_proxy(excess_ret: pd.Series, n_blocks: int = 8) -> float:
     """Combinatorially Symmetric Cross-Validation (C(S, S/2) = 70 splits) OOS failure probability."""
-    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().sort_index().to_numpy(dtype=float)
     if len(r) < n_blocks * 5:
         return 1.0
     blocks = [b for b in np.array_split(r, n_blocks) if len(b) > 2]
@@ -132,7 +151,9 @@ def _deflated_sharpe_blp(rets: pd.Series, n_trials: int) -> float:
     g3 = float(skew(r)) if np.isfinite(skew(r)) else 0.0
     g4 = float(kurtosis(r, fisher=False)) if np.isfinite(kurtosis(r, fisher=False)) else 3.0
 
-    var_sr = max(1e-12, (1.0 - g3 * sr_daily + ((g4 - 1.0) / 4.0) * (sr_daily**2)) / max(1.0, n_eff - 1.0))
+    # Floor BLP bracket at 0.50 so extreme positive-skew lottery payoffs (g3*sr ~= 2) cannot collapse se_sr -> 0
+    blp_bracket = max(0.50, 1.0 - g3 * sr_daily + ((g4 - 1.0) / 4.0) * (sr_daily**2))
+    var_sr = max(1e-12, blp_bracket / max(1.0, n_eff - 1.0))
     se_sr = float(np.sqrt(var_sr))
 
     trials = max(1, int(n_trials))
@@ -148,7 +169,7 @@ def _deflated_sharpe_blp(rets: pd.Series, n_trials: int) -> float:
 
 def _block_placebo_pvalue(excess_ret: pd.Series, n_perm: int = 200, block_size: int = 10) -> float:
     """Deterministic sign-flipping block permutation placebo test (seed=0)."""
-    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().sort_index().to_numpy(dtype=float)
     n = len(r)
     if n < 30:
         return 1.0
@@ -170,7 +191,9 @@ def _crisis_slice_mdds(rets: pd.Series) -> dict[str, float]:
     out: dict[str, float] = {}
     if rets.empty:
         return out
-    ordered = rets.sort_index()
+    ordered = rets.copy()
+    ordered.index = normalize_date_index(ordered.index)
+    ordered = ordered.sort_index()
     for label, (start, end) in CRISIS_WINDOWS.items():
         sl = ordered.loc[start:end]
         if len(sl) >= 10:
@@ -194,17 +217,38 @@ def _exclude_best_year_excess(excess_ret: pd.Series) -> tuple[float, int]:
     return _cum_return(kept), n_years
 
 
-def _rolling_decay_status(excess_ret: pd.Series) -> str:
+def _exclude_top_k_days_excess(excess_ret: pd.Series) -> tuple[float, int]:
+    """Return cumulative excess return after removing the top 1% (clamped to 3..10) best days."""
     r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna()
+    n = len(r)
+    if n < 30:
+        return _cum_return(r), 0
+    k = max(3, min(10, int(0.01 * n)))
+    if k >= n:
+        return 0.0, k
+    trimmed = r.sort_values().iloc[:-k]
+    return _cum_return(trimmed), k
+
+
+def _rolling_decay_status(excess_ret: pd.Series) -> str:
+    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().sort_index()
     if len(r) < 120:
         return "HEALTHY"
-    tail = r.iloc[-60:]
-    prev = r.iloc[:-60]
-    tail_mean = float(tail.mean() * 252.0)
-    prev_mean = float(prev.mean() * 252.0)
-    if tail_mean < -0.10 and prev_mean > 0.0:
+    tail_60 = r.iloc[-60:]
+    prev_60 = r.iloc[:-60]
+    tail_60_mean = float(tail_60.mean() * 252.0)
+    prev_60_mean = float(prev_60.mean() * 252.0)
+    if tail_60_mean < -0.10 and prev_60_mean > 0.0:
         return "RETIRE_CANDIDATE"
-    if tail_mean < 0.0:
+    # Multi-horizon structural death check: catches slow-bleed dead factors (-5%/yr+ over 180d)
+    if len(r) >= 360:
+        tail_180 = r.iloc[-180:]
+        prev_180 = r.iloc[:-180]
+        tail_180_mean = float(tail_180.mean() * 252.0)
+        prev_180_mean = float(prev_180.mean() * 252.0)
+        if tail_180_mean < -0.05 and prev_180_mean > 0.05:
+            return "RETIRE_CANDIDATE"
+    if tail_60_mean < 0.0:
         return "WATCH"
     return "HEALTHY"
 
@@ -221,19 +265,53 @@ def run_gate3(
     min_nw_tstat_short: float = 1.28,
     max_placebo_p_full: float = 0.05,
     max_placebo_p_short: float = 0.15,
+    max_drawdown_cap: float = 0.45,
 ) -> Gate3Result:
-    """Run strategy-level 5F NW Pure Alpha, CSCV PBO, BLP DSR, Placebo, Crisis Slices & decay."""
+    """Run strategy-level 5F NW Pure Alpha, CSCV PBO, BLP DSR, Placebo, Outlier Jackpot, Crisis Slices & decay."""
     reasons: list[str] = []
     warnings: list[str] = []
 
-    valid_days = int(replay.excess_returns_1x.dropna().shape[0])
-    nw_alpha, nw_t = _newey_west_alpha(replay.excess_returns_1x, pit_factors_5f)
-    pbo = _cscv_pbo_proxy(replay.excess_returns_1x)
-    dsr = _deflated_sharpe_blp(replay.excess_returns_1x, n_trials=n_trials)
-    placebo_p = _block_placebo_pvalue(replay.excess_returns_1x)
-    ex_best_yr, n_years = _exclude_best_year_excess(replay.excess_returns_1x)
-    decay = _rolling_decay_status(replay.excess_returns_1x)
+    ex_sorted = replay.excess_returns_1x.sort_index()
+    valid_days = int(ex_sorted.replace([np.inf, -np.inf], np.nan).dropna().shape[0])
+    nw_alpha, nw_t = _newey_west_alpha(ex_sorted, pit_factors_5f)
+    if pit_factors_5f is not None and not pit_factors_5f.empty:
+        f_num_chk = pit_factors_5f.select_dtypes(include=[np.number]).replace([np.inf, -np.inf], np.nan)
+        valid_chk_cols = [
+            c
+            for c in f_num_chk.columns
+            if f_num_chk[c].dropna().shape[0] >= 30 and float(f_num_chk[c].dropna().std(ddof=1)) > 1e-12
+        ]
+        if valid_chk_cols:
+            y_chk = ex_sorted.replace([np.inf, -np.inf], np.nan).dropna().copy()
+            y_chk.index = normalize_date_index(y_chk.index)
+            y_chk = y_chk[~y_chk.index.duplicated(keep="last")]
+            f_sub = f_num_chk[valid_chk_cols].copy()
+            f_sub.index = normalize_date_index(f_sub.index)
+            f_sub = f_sub[~f_sub.index.duplicated(keep="last")]
+            if len(pd.concat([y_chk.rename("y"), f_sub], axis=1, join="inner").dropna()) < 30:
+                warnings.append("WARN:PIT_5F_MISALIGNED_FALLBACK (<30 overlapping days with pit_factors_5f)")
+        elif not f_num_chk.empty:
+            warnings.append("WARN:PIT_5F_MISALIGNED_FALLBACK (all pit_factors_5f columns degenerate or empty)")
+    pbo = _cscv_pbo_proxy(ex_sorted)
+    dsr = _deflated_sharpe_blp(ex_sorted, n_trials=n_trials)
+    placebo_p = _block_placebo_pvalue(ex_sorted)
+    ex_best_yr, n_years = _exclude_best_year_excess(ex_sorted)
+    decay = _rolling_decay_status(ex_sorted)
     crisis_mdds = _crisis_slice_mdds(replay.daily_returns_1x)
+
+    _g3_metrics: dict[str, object] = {
+        "nw_alpha": nw_alpha,
+        "nw_tstat": nw_t,
+        "pbo_cscv": pbo,
+        "dsr": dsr,
+        "placebo_p": placebo_p,
+        "ex_best_year_cum_excess": ex_best_yr,
+        "max_drawdown_1x": replay.max_drawdown_1x,
+        **{f"crisis_mdd.{k}": v for k, v in crisis_mdds.items()},
+    }
+    bad_g3 = [k for k, v in _g3_metrics.items() if not is_finite_number(v)]
+    if bad_g3:
+        reasons.append(f"NON_FINITE_GATE3_METRIC: non-finite values in {bad_g3}")
 
     if valid_days < min_history_days:
         reasons.append(f"INSUFFICIENT_HISTORY: valid_days={valid_days} < {min_history_days}")
@@ -243,6 +321,16 @@ def run_gate3(
 
     if dsr < min_dsr:
         reasons.append(f"DSR_BELOW_THRESHOLD: dsr={dsr:.3f} < {min_dsr:.2f} (trials={max(1, int(n_trials))})")
+
+    # Top-1% outlier jackpot dependence guard (blocks 3-day to 1-week jackpots on >=60d windows)
+    if valid_days >= 60:
+        cum_all = _cum_return(ex_sorted)
+        ex_top_k, k_days = _exclude_top_k_days_excess(ex_sorted)
+        if cum_all > 0.0 and ex_top_k <= 0.0:
+            reasons.append(
+                f"OUTLIER_JACKPOT_DEPENDENCE: cum_excess={cum_all:.4f} turns non-positive "
+                f"({ex_top_k:.4f}) after removing top {k_days} days"
+            )
 
     # Horizon-calibrated statistical significance hard gates:
     # Full >=3 calendar years enforces strict 95% (t>=1.96, p<=0.05);
@@ -291,6 +379,15 @@ def run_gate3(
             reasons.append(f"CRISIS_{bear_key.upper()}_MDD_FAIL: mdd={bmdd:.1%} > 30%")
         elif bmdd > 0.22:
             warnings.append(f"WARN:{bear_key.upper()}_DRAWDOWN ({bmdd:.1%} > 22%)")
+
+    # Full-sample drawdown guard (closes crashes outside the 3 fixed historical crisis slices)
+    full_mdd = float(replay.max_drawdown_1x)
+    if full_mdd > max_drawdown_cap:
+        reasons.append(
+            f"MAX_DRAWDOWN_EXCEEDED: full_sample_mdd={full_mdd:.1%} > {max_drawdown_cap:.0%}"
+        )
+    elif full_mdd > 0.35:
+        warnings.append(f"WARN:HIGH_FULL_SAMPLE_DRAWDOWN (mdd={full_mdd:.1%} > 35%)")
 
     return Gate3Result(
         passed=len(reasons) == 0,

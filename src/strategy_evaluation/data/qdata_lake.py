@@ -11,7 +11,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from strategy_evaluation._normalize import normalize_date_series
+from strategy_evaluation._normalize import (
+    normalize_date_series,
+    normalize_scalar_timestamp,
+    parse_bool_series,
+)
 
 ENV_QDATA_ROOT = "QDATA_ROOT"
 ENV_QDATA_MARKET_DATA_DIR = "QDATA_MARKET_DATA_DIR"
@@ -22,9 +26,10 @@ def resolve_qdata_root(qdata_root: str | Path | None = None) -> Path | None:
     if qdata_root is not None:
         raw = str(qdata_root).strip()
         return Path(raw) if raw else None
-    env_val = os.environ.get(ENV_QDATA_ROOT) or os.environ.get(ENV_QDATA_MARKET_DATA_DIR)
-    if env_val and env_val.strip():
-        return Path(env_val.strip())
+    for env_name in (ENV_QDATA_ROOT, ENV_QDATA_MARKET_DATA_DIR):
+        env_val = os.environ.get(env_name)
+        if env_val and env_val.strip():
+            return Path(env_val.strip())
     return None
 LAKE_SUBDIRS = ("", "daily", "quarterly", "meta", "event", "macro")
 _YEAR_RE = re.compile(r"(19\d{2}|20\d{2})")
@@ -90,20 +95,24 @@ def _normalize_date_col(series: pd.Series) -> pd.Series:
     return normalize_date_series(series, coerce=True)
 
 
+def _normalize_scalar_ts(val: str | int | float | pd.Timestamp) -> pd.Timestamp:
+    return normalize_scalar_timestamp(val)
+
+
 def _prune_partition_files(
     files: list[Path],
     *,
-    start_date: str | None = None,
-    end_date: str | None = None,
-    as_of: str | pd.Timestamp | None = None,
+    start_date: str | int | float | pd.Timestamp | None = None,
+    end_date: str | int | float | pd.Timestamp | None = None,
+    as_of: str | int | float | pd.Timestamp | None = None,
 ) -> list[Path]:
     """Skip partition files whose filename year (YYYY) falls strictly outside [start_date, end_date]."""
-    min_yr = pd.Timestamp(start_date).year if start_date is not None else None
+    min_yr = _normalize_scalar_ts(start_date).year if start_date is not None else None
     max_yr: int | None = None
     if end_date is not None:
-        max_yr = pd.Timestamp(end_date).year
+        max_yr = _normalize_scalar_ts(end_date).year
     if as_of is not None:
-        as_of_yr = pd.Timestamp(as_of).year
+        as_of_yr = _normalize_scalar_ts(as_of).year
         max_yr = as_of_yr if max_yr is None else min(max_yr, as_of_yr)
     if min_yr is None and max_yr is None:
         return files
@@ -150,10 +159,13 @@ def load_qdata_table(
         files = _prune_partition_files(all_files, start_date=start_date, end_date=end_date, as_of=as_of)
         df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
 
-    # Normalize symbol column
+    # Normalize symbol column (drop null/blank rows rather than turning NaN into ghost 'NAN' symbol)
     for col in ("symbol", "ts_code", "stock_code", "index_code"):
         if col in df.columns:
-            df["symbol"] = df[col].map(canonicalize_a_share_symbol)
+            df["symbol"] = df[col].map(
+                lambda x: canonicalize_a_share_symbol(x) if pd.notna(x) and str(x).strip() != "" else np.nan
+            )
+            df = df.dropna(subset=["symbol"])
             break
 
     # Normalize trade_date / date column
@@ -164,19 +176,19 @@ def load_qdata_table(
 
     # Strict PIT guard on announcement/known_at dates if present
     if as_of is not None:
-        cutoff = pd.Timestamp(as_of)
+        cutoff = _normalize_scalar_ts(as_of)
         for pit_col in ("known_at", "ann_date"):
             if pit_col in df.columns:
                 pit_dt = _normalize_date_col(df[pit_col])
-                df = df[pit_dt.isna() | (pit_dt <= cutoff)]
+                df = df[pit_dt.notna() & (pit_dt <= cutoff)]
         if "date" in df.columns:
             df = df[df["date"] <= cutoff]
 
     if "date" in df.columns:
         if start_date is not None:
-            df = df[df["date"] >= pd.Timestamp(start_date)]
+            df = df[df["date"] >= _normalize_scalar_ts(start_date)]
         if end_date is not None:
-            df = df[df["date"] <= pd.Timestamp(end_date)]
+            df = df[df["date"] <= _normalize_scalar_ts(end_date)]
 
     return df.reset_index(drop=True)
 
@@ -185,19 +197,20 @@ def _extract_single_index_returns(df: pd.DataFrame, norm_code: str) -> pd.Series
     sub = df[df["symbol"] == norm_code].sort_values("date").drop_duplicates(subset=["date"], keep="last")
     if sub.empty:
         return None
-    closes = pd.to_numeric(sub["close"], errors="coerce")
+    closes = pd.to_numeric(sub["close"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    closes = closes.where(closes > 0.0)
     rets = closes.pct_change(fill_method=None)
     if len(rets) > 0 and pd.isna(rets.iloc[0]):
         if "pre_close" in sub.columns:
             pre0 = pd.to_numeric(sub["pre_close"].iloc[0], errors="coerce")
             c0 = closes.iloc[0]
-            if pd.notna(pre0) and pre0 > 0.0 and pd.notna(c0):
+            if pd.notna(pre0) and np.isfinite(float(pre0)) and float(pre0) > 0.0 and pd.notna(c0):
                 rets.iloc[0] = float(c0 / pre0 - 1.0)
         elif "pct_chg" in sub.columns:
             p0 = pd.to_numeric(sub["pct_chg"].iloc[0], errors="coerce")
-            if pd.notna(p0):
+            if pd.notna(p0) and np.isfinite(float(p0)):
                 rets.iloc[0] = float(p0) / 100.0
-    rets = rets.fillna(0.0)
+    rets = rets.replace([np.inf, -np.inf], np.nan).fillna(0.0)
     rets.index = pd.DatetimeIndex(sub["date"])
     rets.name = norm_code
     return rets
@@ -287,17 +300,21 @@ def load_qdata_market_panel(
 
     is_unadjusted = "adjust" not in daily.columns or (daily["adjust"].astype(str).str.lower() == "none").all()
 
+    for _num_col in ("open", "high", "low", "close", "raw_close", "pre_close", "vwap", "amount", "volume", "vol"):
+        if _num_col in daily.columns:
+            daily[_num_col] = pd.to_numeric(daily[_num_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+
     # Preserve unadjusted raw_close for exact A-share 100-share lot sizing
     if "raw_close" not in daily.columns:
-        daily["raw_close"] = daily["close"].astype(float)
+        daily["raw_close"] = daily["close"]
 
     # Detect amount/volume units (compatible with both Tushare 千元/手 AND normalized CNY/股)
     vol_col = "volume" if "volume" in daily.columns else ("vol" if "vol" in daily.columns else None)
     amount_cny: pd.Series | None = None
     if "amount" in daily.columns:
-        amt = daily["amount"].astype(float)
+        amt = daily["amount"]
         if vol_col is not None:
-            vol = daily[vol_col].astype(float)
+            vol = daily[vol_col]
             valid_ratio = (vol > 0.0) & (daily["raw_close"] > 0.0) & (amt > 0.0)
             if valid_ratio.any():
                 med_ratio = float(np.median(amt[valid_ratio] / (daily["raw_close"][valid_ratio] * vol[valid_ratio])))
@@ -319,7 +336,7 @@ def load_qdata_market_panel(
                 if "vwap" not in daily.columns:
                     raw_vwap = np.where(shares_vol > 0.0, amount_cny / shares_vol, daily["raw_close"])
                     if {"low", "high"}.issubset(daily.columns):
-                        raw_vwap = np.clip(raw_vwap, daily["low"].astype(float), daily["high"].astype(float))
+                        raw_vwap = np.clip(raw_vwap, daily["low"], daily["high"])
                     daily["vwap"] = raw_vwap
             else:
                 amount_cny = amt
@@ -347,7 +364,7 @@ def load_qdata_market_panel(
         "close",
     }.issubset(daily.columns):
         pre = (
-            daily["pre_close"].astype(float)
+            daily["pre_close"]
             if "pre_close" in daily.columns
             else daily.groupby("symbol", sort=False)["close"].shift(1)
         )
@@ -360,7 +377,7 @@ def load_qdata_market_panel(
         is_bse = daily["symbol"].str.endswith(".BJ") | codes.str.startswith(("43", "83", "87", "92"))
         limit_pct = limit_pct.mask(is_bse, 0.30)
         if "is_st" in daily.columns:
-            st_main = daily["is_st"].eq(True) & (~is_star) & (~is_chinext_20) & (~is_bse)
+            st_main = parse_bool_series(daily["is_st"]) & (~is_star) & (~is_chinext_20) & (~is_bse)
             limit_pct = limit_pct.mask(st_main, 0.05)
         one_line = (daily["high"] > 0.0) & ((daily["high"] - daily["low"]).abs() <= 1e-6)
         valid_pre = pre.notna() & (pre > 0.0)
@@ -380,18 +397,24 @@ def load_qdata_market_panel(
                 as_of=as_of,
             )
             if {"date", "symbol", "adj_factor"}.issubset(adj.columns):
-                adj = adj[["date", "symbol", "adj_factor"]].drop_duplicates(
+                adj = adj[["date", "symbol", "adj_factor"]].copy()
+                adj["adj_factor"] = pd.to_numeric(adj["adj_factor"], errors="coerce").replace(
+                    [np.inf, -np.inf], np.nan
+                )
+                adj["adj_factor"] = adj["adj_factor"].where(adj["adj_factor"] > 0.0)
+                adj = adj.sort_values(["symbol", "date"]).drop_duplicates(
                     subset=["date", "symbol"], keep="last"
                 )
                 if "adj_factor" in daily.columns:
                     daily = daily.drop(columns=["adj_factor"])
                 daily = daily.merge(adj, on=["date", "symbol"], how="left")
+                # Strictly causal per-symbol forward fill only (never .bfill(), which leaks future & cross-symbol factors)
                 daily["adj_factor"] = (
-                    daily.groupby("symbol", sort=False)["adj_factor"].ffill().bfill().fillna(1.0)
+                    daily.groupby("symbol", sort=False)["adj_factor"].ffill().fillna(1.0)
                 )
                 for px_col in ("open", "high", "low", "close", "vwap"):
                     if px_col in daily.columns:
-                        daily[px_col] = daily[px_col].astype(float) * daily["adj_factor"]
+                        daily[px_col] = daily[px_col] * daily["adj_factor"]
         except QDataLakeError:
             pass
 
@@ -400,11 +423,13 @@ def load_qdata_market_panel(
         candidates = list(dict.fromkeys((basic_table, "stock_info", "meta/stock_info", "fulla_stock_info")))
         for bt in candidates:
             try:
-                basic = load_qdata_table(qdata_root, bt)
+                basic = load_qdata_table(qdata_root, bt, as_of=as_of)
                 if {"symbol", "industry"}.issubset(basic.columns):
+                    b_clean = basic.dropna(subset=["industry"])
+                    if "date" in b_clean.columns:
+                        b_clean = b_clean.sort_values(["symbol", "date"])
                     ind_map = (
-                        basic.dropna(subset=["industry"])
-                        .drop_duplicates(subset=["symbol"], keep="last")
+                        b_clean.drop_duplicates(subset=["symbol"], keep="last")
                         .set_index("symbol")["industry"]
                     )
                     if len(ind_map) > 0:

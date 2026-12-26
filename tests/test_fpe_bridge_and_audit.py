@@ -29,7 +29,7 @@ def _make_card(strategy_id: str, family_id: str, qualified_functions: list[str])
         "rebalance_type": "periodic",
         "execution_timing": "t_close_to_t1_vwap",
         "required_data_feeds": ["daily_ohlcv"],
-        "max_portfolio_weight": 0.30,
+        "max_portfolio_weight": 0.60,
         "max_single_stock_weight": 0.15,
         "max_industry_weight": 0.40,
         "signal_origin": "non_factor",
