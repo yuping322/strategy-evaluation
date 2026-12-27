@@ -14,7 +14,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: pip install -e ".[dev]" pytest-cov
+        run: pip install -e ".[dev]" pytest-cov -r requirements-qdata.txt
       - name: Lint (ruff)
         run: ruff check src tests
       - name: Zero reverse-import architectural guard

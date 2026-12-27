@@ -7,6 +7,7 @@ import os
 import re
 import warnings
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -16,6 +17,8 @@ from strategy_evaluation._normalize import (
     normalize_scalar_timestamp,
     parse_bool_series,
 )
+
+from ._qdata_snapshot import open_snapshot, publication, query_frame
 
 ENV_QDATA_ROOT = "QDATA_ROOT"
 ENV_QDATA_MARKET_DATA_DIR = "QDATA_MARKET_DATA_DIR"
@@ -136,6 +139,7 @@ def load_qdata_table(
     qdata_root: str | Path | None,
     table_name: str,
     *,
+    _client: Any = None,
     start_date: str | None = None,
     end_date: str | None = None,
     as_of: str | pd.Timestamp | None = None,
@@ -148,19 +152,30 @@ def load_qdata_table(
             f"{ENV_QDATA_ROOT} / {ENV_QDATA_MARKET_DATA_DIR}"
         )
     root = Path(resolved)
-    target = _resolve_table_dir(root, table_name)
 
-    if target.is_file():
-        df = pd.read_parquet(target)
+    client = _client
+    if client is None:
+        manifest = publication(root)
+        if manifest:
+            client = open_snapshot(manifest)
+    if client is not None:
+        dataset = table_name.removeprefix("meta/") if isinstance(table_name, str) else ""
+        if not client.catalog.snapshot_partitions(client.resolved_snapshot_id, dataset):
+            raise QDataLakeError(f"{table_name!r} absent from qdata snapshot {client.resolved_snapshot_id}")
+        df = query_frame(client, dataset, start=start_date, end=end_date, as_of=as_of)
     else:
-        all_files = sorted(target.glob("*.parquet"))
-        if not all_files:
-            raise QDataLakeError(f"No .parquet partitions found in {target}")
-        files = _prune_partition_files(all_files, start_date=start_date, end_date=end_date, as_of=as_of)
-        df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+        target = _resolve_table_dir(root, table_name)
+        if target.is_file():
+            df = pd.read_parquet(target)
+        else:
+            all_files = sorted(target.glob("*.parquet"))
+            if not all_files:
+                raise QDataLakeError(f"No .parquet partitions found in {target}")
+            files = _prune_partition_files(all_files, start_date=start_date, end_date=end_date, as_of=as_of)
+            df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
 
     # Normalize symbol column (drop null/blank rows rather than turning NaN into ghost 'NAN' symbol)
-    for col in ("symbol", "ts_code", "stock_code", "index_code"):
+    for col in ("symbol", "ts_code", "stock_code", "etf_code", "index_code"):
         if col in df.columns:
             df["symbol"] = df[col].map(
                 lambda x: canonicalize_a_share_symbol(x) if pd.notna(x) and str(x).strip() != "" else np.nan
@@ -177,7 +192,7 @@ def load_qdata_table(
     # Strict PIT guard on announcement/known_at dates if present
     if as_of is not None:
         cutoff = _normalize_scalar_ts(as_of)
-        for pit_col in ("known_at", "ann_date"):
+        for pit_col in ("known_at", "ann_date", "pub_date"):
             if pit_col in df.columns:
                 pit_dt = _normalize_date_col(df[pit_col])
                 df = df[pit_dt.notna() & (pit_dt <= cutoff)]
@@ -284,9 +299,12 @@ def load_qdata_market_panel(
     - Auto-joins `adj_factor` ONLY when `adjust == 'none'` (or absent), preserving `raw_close` for lot sizing
     - Optional `compact=True` drops auxiliary raw columns to halve RAM on multi-year Full-A backtests
     """
+    manifest = publication(resolve_qdata_root(qdata_root))
+    client = open_snapshot(manifest) if manifest else None
     daily = load_qdata_table(
         qdata_root,
         daily_table,
+        _client=client,
         start_date=start_date,
         end_date=end_date,
         as_of=as_of,
@@ -392,6 +410,7 @@ def load_qdata_market_panel(
             adj = load_qdata_table(
                 qdata_root,
                 adj_table,
+                _client=client,
                 start_date=start_date,
                 end_date=end_date,
                 as_of=as_of,
@@ -423,7 +442,7 @@ def load_qdata_market_panel(
         candidates = list(dict.fromkeys((basic_table, "stock_info", "meta/stock_info", "fulla_stock_info")))
         for bt in candidates:
             try:
-                basic = load_qdata_table(qdata_root, bt, as_of=as_of)
+                basic = load_qdata_table(qdata_root, bt, as_of=as_of, _client=client)
                 if {"symbol", "industry"}.issubset(basic.columns):
                     b_clean = basic.dropna(subset=["industry"])
                     if "date" in b_clean.columns:

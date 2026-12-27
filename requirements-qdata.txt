@@ -1,0 +1,2 @@
+# Same reader/exporter as routine-lake-v2-r1
+quant-data-platform @ git+https://github.com/yuping322/quant-data-platform.git@c56bacab63e5b94cb6de72130cdc3fd4fab502e5
