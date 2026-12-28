@@ -3583,3 +3583,173 @@ def test_c99_normalize_date_series_mixed_tz_preserves_local_date_zero_warnings()
         pd.Timestamp("2024-01-04"),
         pd.Timestamp("2024-01-05"),
     ]
+
+
+def test_c100_passport_verify_rejects_missing_identity_and_contradictory_presets(tmp_path: Path) -> None:
+    """C100: verify_strategy_passport & verify_portfolio_passport fail-closed on missing identity/issued_at or contradictory presets."""
+    from strategy_evaluation.contracts.protocol import compute_weights_sha256
+    from strategy_evaluation.passport.schema import (
+        PORTFOLIO_PASSPORT_SCHEMA,
+        STRATEGY_PASSPORT_SCHEMA,
+        compute_passport_sha256,
+        verify_portfolio_passport,
+        verify_strategy_passport,
+    )
+
+    w_df = pd.DataFrame({"date": ["2024-01-02"], "symbol": ["000001.SZ"], "weight": [0.5]})
+    w_path = tmp_path / "w.parquet"
+    w_df.to_parquet(w_path, index=False)
+    w_sha = compute_weights_sha256(w_df)
+
+    # 1. Missing required identity & issued_at fields (even if re-signed with valid sha256)
+    minimal_sp = {
+        "schema_version": STRATEGY_PASSPORT_SCHEMA,
+        "verdict": "PASS",
+        "mode": "entrypoint",
+        "approved_presets": ["50w"],
+        "preset_results": {"50w": {"passed": True, "weights_path": "w.parquet", "weights_sha256": w_sha}},
+        "expires_at": "2099-01-01T00:00:00+00:00",
+    }
+    minimal_sp["passport_sha256"] = compute_passport_sha256(minimal_sp)
+    sp_min_file = tmp_path / "min_passport.json"
+    sp_min_file.write_text(json.dumps(minimal_sp), encoding="utf-8")
+    res_min = verify_strategy_passport(sp_min_file)
+    assert not res_min.valid
+    assert any("PASSPORT_MISSING_FIELD" in e for e in res_min.errors)
+
+    # 2. Duplicate approved_presets, overlap with rejected_presets, and preset_results[k].preset mismatch
+    bad_presets_sp = {
+        "schema_version": STRATEGY_PASSPORT_SCHEMA,
+        "verdict": "PASS",
+        "mode": "entrypoint",
+        "strategy_id": "s_bad",
+        "family_id": "fam_bad",
+        "track": "low_freq",
+        "logic_sha256": "a" * 64,
+        "issued_at": "2026-01-01T00:00:00+00:00",
+        "expires_at": "2099-01-01T00:00:00+00:00",
+        "approved_presets": ["50w", "50w"],
+        "rejected_presets": {"50w": ["FAIL"]},
+        "preset_results": {
+            "50w": {"preset": "100w", "passed": True, "weights_path": "w.parquet", "weights_sha256": w_sha}
+        },
+    }
+    bad_presets_sp["passport_sha256"] = compute_passport_sha256(bad_presets_sp)
+    sp_bad_file = tmp_path / "bad_presets_passport.json"
+    sp_bad_file.write_text(json.dumps(bad_presets_sp), encoding="utf-8")
+    res_bad = verify_strategy_passport(sp_bad_file)
+    assert not res_bad.valid
+    assert any("duplicate approved preset" in e for e in res_bad.errors)
+    assert any("both approved_presets and rejected_presets" in e for e in res_bad.errors)
+    assert any("mismatch" in e for e in res_bad.errors)
+
+    # 3. Portfolio passport missing portfolio_id and issued_at
+    minimal_pp = {
+        "schema_version": PORTFOLIO_PASSPORT_SCHEMA,
+        "verdict": "PASS",
+        "sleeves": [{"strategy_id": "s1", "preset": "50w", "weight": 0.5}],
+        "netting_policy": "weighted_sum",
+        "expires_at": "2099-01-01T00:00:00+00:00",
+    }
+    minimal_pp["passport_sha256"] = compute_passport_sha256(minimal_pp)
+    pp_min_file = tmp_path / "port_min_passport.json"
+    pp_min_file.write_text(json.dumps(minimal_pp), encoding="utf-8")
+    res_pp = verify_portfolio_passport(pp_min_file)
+    assert not res_pp.valid
+    assert any("portfolio_id" in e for e in res_pp.errors)
+    assert any("issued_at" in e for e in res_pp.errors)
+
+
+def test_c101_export_fpe_rejects_non_dict_passport_root_under_fail_on_invalid(tmp_path: Path) -> None:
+    """C101: export_passports_for_fpe must fail-closed on non-dict JSON root when fail_on_invalid=True."""
+    from strategy_evaluation.bridge.fpe_export import export_passports_for_fpe
+
+    pp_dir = tmp_path / "passports"
+    pp_dir.mkdir()
+    (pp_dir / "corrupt_passport.json").write_text("[1, 2, 3]", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="must be an object"):
+        export_passports_for_fpe(
+            passports_dir=pp_dir,
+            output_dir=tmp_path / "fpe_out",
+            fail_on_invalid=True,
+        )
+
+
+def test_c102_risk_gate_live_incremental_matches_batch_across_halts_and_thin_cs() -> None:
+    """C102: RiskGateFilter v9 single-day incremental stepping via hysteresis_state is bit-for-bit identical to batch backtest across market-wide halts and thin cross-sections."""
+    from strategy_evaluation.contracts.factor_manifest import AdmittedFactorEntry, FactorManifest
+    from strategy_evaluation.filters.risk_gate import RiskGateConfig, RiskGateFilter
+
+    manifest = FactorManifest(
+        schema_version="factor_manifest/1.0",
+        factor_compute_commit="a" * 40,
+        factor_evaluation_commit="b" * 40,
+        generated_at="2026-01-01T00:00:00+00:00",
+        manifest_sha256="c" * 64,
+        factors={"f1": AdmittedFactorEntry(factor_id="f1", route="GATE_ONLY", direction=1, best_horizon=5)},
+    )
+    rg = RiskGateFilter(manifest, RiskGateConfig.neut6_drop20_buf5())
+    dates = pd.bdate_range("2024-01-02", periods=6)
+    syms = [f"{i:06d}.SZ" for i in range(1, 201)]
+    rng = np.random.default_rng(42)
+    f1 = pd.DataFrame(rng.normal(size=(6, 200)), index=dates, columns=syms)
+    lmv = pd.DataFrame(rng.uniform(20, 25, size=(6, 200)), index=dates, columns=syms)
+    ind = pd.DataFrame({s: [f"Ind{int(s[:6]) % 5}"] * 6 for s in syms}, index=dates)
+    elig = pd.DataFrame(True, index=dates, columns=syms)
+
+    # Test both market-wide suspension (0 eligible) and thin cross-section (< min_cross_section) on day 2
+    elig_halt = elig.copy()
+    elig_halt.iloc[2, :] = False
+    f1_thin = f1.copy()
+    f1_thin.iloc[2, 3:] = np.nan
+
+    for e_df, f_df in [(elig_halt, f1), (elig, f1_thin)]:
+        batch = rg.compute_keep_mask({"f1": f_df}, eligible=e_df, log_mktcap=lmv, industry=ind)
+        state = None
+        for t in range(len(dates)):
+            sl = slice(t, t + 1)
+            step = rg.compute_keep_mask(
+                {"f1": f_df.iloc[sl]},
+                eligible=e_df.iloc[sl],
+                log_mktcap=lmv.iloc[sl],
+                industry=ind.iloc[sl],
+                initial_held=state,
+            )
+            state = step.hysteresis_state
+            pd.testing.assert_series_equal(step.keep_mask.iloc[0], batch.keep_mask.iloc[t])
+        assert state is not None
+        assert batch.hysteresis_state is not None
+        pd.testing.assert_series_equal(state, batch.hysteresis_state)
+
+
+def test_c103_gate3_short_window_single_day_windfall_masking_slow_bleed() -> None:
+    """C103: Gate 3 must reject a 50-day strategy whose positive return comes solely from a single-day windfall masking steady bleed."""
+    from strategy_evaluation.execution.replay import ReplayResult
+    from strategy_evaluation.gates.gate3_overfit_alpha import run_gate3
+
+    dates = pd.bdate_range("2024-01-02", periods=50)
+    ex = pd.Series([-0.002] * 50, index=dates, dtype=float)
+    ex.iloc[10] = 0.25  # 1-day +25% windfall masking 49 days of -0.2%/day bleed
+    bench = pd.Series(0.0, index=dates, dtype=float)
+    dummy_replay = ReplayResult(
+        daily_returns_1x=ex,
+        daily_returns_2x=ex,
+        daily_returns_next_open=ex,
+        benchmark_returns=bench,
+        excess_returns_1x=ex,
+        excess_returns_2x=ex,
+        ann_turnover_1way=1.0,
+        cagr_1x=0.50,
+        excess_cagr_1x=0.50,
+        excess_cagr_2x=0.45,
+        sharpe_1x=2.0,
+        max_drawdown_1x=0.10,
+        fill_ratio_50w=0.98,
+        fill_ratio_100w=0.99,
+        non_high_price_lot_too_small_rate=0.0,
+        next_open_decay_ratio=0.0,
+    )
+    g3 = run_gate3(replay=dummy_replay, pit_factors_5f=None, n_trials=1)
+    assert not g3.passed
+    assert any("OUTLIER_JACKPOT_DEPENDENCE" in r for r in g3.reasons)

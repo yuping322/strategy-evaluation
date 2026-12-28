@@ -111,6 +111,10 @@ def export_passports_for_fpe(
             skipped[pp_path.stem] = [err_msg]
             continue
         if not isinstance(raw, dict):
+            err_msg = f"passport JSON root must be an object, got {type(raw).__name__}"
+            if fail_on_invalid:
+                raise ValueError(f"Invalid strategy passport {pp_path.name!r}: {err_msg}")
+            skipped[pp_path.stem] = [err_msg]
             continue
         if raw.get("schema_version") != "strategy_passport/1.0":
             continue  # ignore portfolio passports or unrelated json files

@@ -199,6 +199,10 @@ def verify_strategy_passport(
         errs.append(f"passport verdict is {verdict!r} (must be 'PASS' for admission)")
     if raw.get("mode") != "entrypoint":
         errs.append(f"passport mode is {raw.get('mode')!r} (only 'entrypoint' may grant PASS)")
+    for req_field in ("strategy_id", "family_id", "track", "logic_sha256"):
+        req_val = raw.get(req_field)
+        if not isinstance(req_val, str) or not req_val.strip():
+            errs.append(f"PASSPORT_MISSING_FIELD: missing or blank required field {req_field!r}")
 
     declared_sha = str(raw.get("passport_sha256") or "")
     if not declared_sha:
@@ -243,9 +247,11 @@ def verify_strategy_passport(
             errs.append(f"passport has malformed expires_at={exp!r}")
 
     issued = raw.get("issued_at")
-    if issued:
+    if not isinstance(issued, str) or not issued.strip():
+        errs.append("PASSPORT_MISSING_FIELD: missing required issued_at")
+    else:
         try:
-            issued_dt = _parse_iso(str(issued))
+            issued_dt = _parse_iso(issued)
             if issued_dt > ref_now + timedelta(days=1):
                 errs.append(f"PASSPORT_INCONSISTENT: future-dated issued_at ({issued}) > now")
             if exp_dt is not None and issued_dt > exp_dt:
@@ -261,14 +267,36 @@ def verify_strategy_passport(
         preset_results = {}
     else:
         preset_results = raw_pr
+    raw_rej = raw.get("rejected_presets")
+    if raw_rej is not None and not isinstance(raw_rej, dict):
+        errs.append(f"PASSPORT_INCONSISTENT: rejected_presets must be a dict, got {type(raw_rej).__name__}")
+        rejected_keys: set[str] = set()
+    else:
+        rejected_keys = set(raw_rej.keys()) if isinstance(raw_rej, dict) else set()
+
     if isinstance(approved_presets, list):
+        seen_presets: set[str] = set()
         for preset in approved_presets:
+            if not isinstance(preset, str) or not preset.strip():
+                errs.append(f"PASSPORT_INCONSISTENT: invalid approved_presets entry {preset!r}")
+                continue
+            if preset in seen_presets:
+                errs.append(f"PASSPORT_INCONSISTENT: duplicate approved preset {preset!r}")
+                continue
+            seen_presets.add(preset)
+            if preset in rejected_keys:
+                errs.append(f"PASSPORT_INCONSISTENT: preset {preset!r} listed in both approved_presets and rejected_presets")
             info = preset_results.get(preset)
             if not isinstance(info, dict):
                 errs.append(f"PASSPORT_INCONSISTENT: approved preset {preset!r} missing from preset_results")
                 continue
             if info.get("passed") is not True:
                 errs.append(f"PASSPORT_INCONSISTENT: approved preset {preset!r} has passed={info.get('passed')!r}")
+            declared_preset_name = info.get("preset")
+            if declared_preset_name is not None and declared_preset_name != preset:
+                errs.append(
+                    f"PASSPORT_INCONSISTENT: preset_results[{preset!r}].preset={declared_preset_name!r} mismatch"
+                )
 
     if verify_weights and isinstance(approved_presets, list):
         has_prior_errs = len(errs) > 0
@@ -364,6 +392,9 @@ def verify_portfolio_passport(
         errs.append(f"unexpected schema_version={schema!r}")
     if verdict != "PASS":
         errs.append(f"portfolio passport verdict is {verdict!r} (must be 'PASS')")
+    raw_pid = raw.get("portfolio_id")
+    if not isinstance(raw_pid, str) or not raw_pid.strip():
+        errs.append("PASSPORT_MISSING_FIELD: missing or blank required portfolio_id")
     raw_sleeves = raw.get("sleeves")
     if not isinstance(raw_sleeves, list) or len(raw_sleeves) == 0:
         errs.append("portfolio passport has empty or non-list sleeves")
@@ -429,9 +460,11 @@ def verify_portfolio_passport(
             errs.append(f"portfolio passport has malformed expires_at={exp!r}")
 
     issued = raw.get("issued_at")
-    if issued:
+    if not isinstance(issued, str) or not issued.strip():
+        errs.append("PASSPORT_MISSING_FIELD: missing required issued_at")
+    else:
         try:
-            issued_dt = _parse_iso(str(issued))
+            issued_dt = _parse_iso(issued)
             if issued_dt > ref_now + timedelta(days=1):
                 errs.append(f"PASSPORT_INCONSISTENT: future-dated issued_at ({issued}) > now")
             if exp_dt is not None and issued_dt > exp_dt:

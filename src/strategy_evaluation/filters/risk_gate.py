@@ -232,6 +232,7 @@ class RiskGateResult:
     daily_stats: pd.DataFrame
     used_factors: tuple[str, ...]
     manifest_sha256: str
+    hysteresis_state: pd.Series | None = None
 
 
 def _normalize_dt_index(idx: pd.Index | pd.Series, *, name: str) -> pd.DatetimeIndex:
@@ -874,6 +875,11 @@ class RiskGateFilter:
         exclude_df = pd.DataFrame(elig_arr & (~keep_arr), index=dates, columns=assets, dtype=bool)
         stats_df = pd.DataFrame(stats_rows).set_index("date")
 
+        hyst_state = (
+            pd.Series(prev_kept.copy(), index=assets, dtype=bool, name="hysteresis_state")
+            if prev_kept is not None
+            else None
+        )
         return RiskGateResult(
             keep_mask=keep_df,
             exclude_mask=exclude_df,
@@ -881,6 +887,7 @@ class RiskGateFilter:
             daily_stats=stats_df,
             used_factors=self.factor_ids,
             manifest_sha256=self.manifest.manifest_sha256,
+            hysteresis_state=hyst_state,
         )
 
     def filter_target_weights(

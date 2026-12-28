@@ -322,8 +322,8 @@ def run_gate3(
     if dsr < min_dsr:
         reasons.append(f"DSR_BELOW_THRESHOLD: dsr={dsr:.3f} < {min_dsr:.2f} (trials={max(1, int(n_trials))})")
 
-    # Top-1% outlier jackpot dependence guard (blocks 3-day to 1-week jackpots on >=60d windows)
-    if valid_days >= 60:
+    # Top-1% (min 3 days) outlier jackpot dependence guard (blocks 1-day to 1-week jackpots on >=30d windows)
+    if valid_days >= 30:
         cum_all = _cum_return(ex_sorted)
         ex_top_k, k_days = _exclude_top_k_days_excess(ex_sorted)
         if cum_all > 0.0 and ex_top_k <= 0.0:
