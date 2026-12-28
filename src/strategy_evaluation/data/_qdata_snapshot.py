@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any
@@ -11,28 +10,18 @@ import pandas as pd
 
 
 def publication(root: Path | None) -> Path | None:
+    # Legacy directory readers remain usable without the optional SDK.
     if root is None:
         return None
-    root = root.expanduser()
-    if root.name in {"market_data", "snapshots"}:
-        root = root.parent
-    directory = root / "snapshots"
-    sid = os.environ.get("QDATA_SNAPSHOT_ID", "").strip() or "latest"
-    if sid == "latest":
-        if not directory.exists() and not (root / "canonical").exists():
-            return None
-        sid = (directory / "CURRENT").read_text(encoding="utf-8").strip()
-    if not sid or sid == "latest" or Path(sid).name != sid:
-        raise ValueError(f"Invalid qdata snapshot id {sid!r}")
-    path = directory / f"{sid}.json"
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    if (
-        manifest.get("snapshot_id") != sid
-        or manifest.get("status") != "COMMITTED"
-        or not manifest.get("partitions")
-    ):
-        raise ValueError(f"Invalid qdata publication: {path}")
-    return path
+    base = root.expanduser()
+    if base.name in {"market_data", "snapshots"}:
+        base = base.parent
+    if (os.environ.get("QDATA_SNAPSHOT_ID", "").strip() in {"", "latest"}
+            and not (base / "snapshots").exists() and not (base / "canonical").exists()):
+        return None
+    from qdata.api.publication import publication as resolve
+
+    return resolve(base)
 
 
 def open_snapshot(path: Path) -> Any:

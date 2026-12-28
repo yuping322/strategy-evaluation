@@ -1,2 +1,2 @@
-# Same reader/exporter as routine-lake-v2-r1
-quant-data-platform @ git+https://github.com/yuping322/quant-data-platform.git@c56bacab63e5b94cb6de72130cdc3fd4fab502e5
+# Pinned snapshot resolver and lazy provider adapters
+quant-data-platform @ git+https://github.com/yuping322/quant-data-platform.git@0b63a52afefd4315d4195bda7f564fb3fbed7a07

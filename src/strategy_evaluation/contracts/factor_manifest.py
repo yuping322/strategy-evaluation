@@ -35,6 +35,7 @@ class AdmittedFactorEntry:
     icir: float | None = None
     q_value: float | None = None
     gate7_retention: float | None = None
+    target_regimes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -110,7 +111,7 @@ def load_factor_manifest(source: str | Path | dict[str, Any]) -> FactorManifest:
         if "route" not in info or not isinstance(info["route"], str) or not info["route"]:
             raise ValueError(f"Manifest factor entry {fid!r} missing required non-empty 'route'")
         raw_dir = info.get("direction")
-        if isinstance(raw_dir, bool) or raw_dir not in (-1, 1):
+        if type(raw_dir) is not int or raw_dir not in (-1, 1):
             raise ValueError(
                 f"Manifest factor entry {fid!r} has invalid direction={raw_dir!r}; expected 1 or -1"
             )
@@ -119,18 +120,26 @@ def load_factor_manifest(source: str | Path | dict[str, Any]) -> FactorManifest:
             raise ValueError(
                 f"Manifest factor entry {fid!r} has invalid best_horizon={raw_h!r}; expected int >= 1"
             )
-        raw_g6 = info.get("gate6_pass", False)
+        raw_g6 = info.get("gate6_pass")
         if not isinstance(raw_g6, bool):
             raise ValueError(
                 f"Manifest factor entry {fid!r} has non-bool gate6_pass={raw_g6!r}"
             )
 
+        targets = info.get("target_regimes", [])
+        if (
+            not isinstance(targets, list)
+            or (info["route"] == "CONDITIONAL_REGIME" and not targets)
+            or any(not isinstance(item, str) or not item.strip() for item in targets)
+        ):
+            raise ValueError(f"Invalid target_regimes for factor {fid!r}")
         factors[str(fid)] = AdmittedFactorEntry(
             factor_id=str(fid),
             route=str(info["route"]),
             direction=int(raw_dir),
             best_horizon=int(raw_h),
             gate6_pass=bool(raw_g6),
+            target_regimes=tuple(item.strip() for item in targets),
             valid_regime=str(info["valid_regime"]) if info.get("valid_regime") is not None else None,
             eval_window_days=_opt_int(info.get("eval_window_days")),
             icir=_opt_float(info.get("icir")),
@@ -177,6 +186,9 @@ def validate_card_against_manifest(
             reasons.append(
                 f"factor_id={dep.factor_id!r} not found in admitted_factors_manifest.json"
             )
+            continue
+        if entry.route == "CONDITIONAL_REGIME" and not entry.target_regimes:
+            reasons.append(f"factor_id={dep.factor_id!r} has no target_regimes")
             continue
         if entry.route not in ALLOWED_ROUTES:
             reasons.append(f"factor_id={dep.factor_id!r} has invalid route={entry.route!r}")

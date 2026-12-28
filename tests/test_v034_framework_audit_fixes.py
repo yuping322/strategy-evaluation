@@ -102,6 +102,7 @@ def test_manifest_supports_conditional_regime_and_rejects_nan_float() -> None:
                     "best_horizon": 20,
                     "gate6_pass": True,
                     "valid_regime": "LOW_VOL",
+                    "target_regimes": ["LOW_VOL"],
                 }
             },
         }

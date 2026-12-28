@@ -251,7 +251,7 @@ def _max_dd(rets: pd.Series) -> float:
     if bool((1.0 + r <= 0.0).any()):
         return 1.0
     log_curve = np.cumsum(np.log1p(r.to_numpy(dtype=float)))
-    peak = np.maximum.accumulate(log_curve)
+    peak = np.maximum.accumulate(np.maximum(log_curve, 0.0))
     # In log-space, drawdown = 1 - exp(log_curve - peak) in [0, 1], overflow-proof for any return scale
     dd = -np.expm1(np.clip(log_curve - peak, -700.0, 0.0))
     return float(min(1.0, max(0.0, float(np.max(dd)))))

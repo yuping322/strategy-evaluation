@@ -59,7 +59,7 @@ def round_buy_shares(symbol: str, target_notional: float, price: float) -> tuple
     if not math.isfinite(target_notional) or target_notional <= 0.0:
         return 0, None
     rule = board_lot_rule(symbol)
-    raw_shares = int(math.floor(target_notional / price + 1e-12))
+    raw_shares = math.floor(math.nextafter(target_notional / price, math.inf))
     if raw_shares < rule.min_shares:
         return 0, "LOT_TOO_SMALL"
     extra = raw_shares - rule.min_shares

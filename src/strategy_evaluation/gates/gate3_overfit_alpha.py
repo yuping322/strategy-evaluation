@@ -98,8 +98,10 @@ def _newey_west_alpha(
 
 def _cscv_pbo_proxy(excess_ret: pd.Series, n_blocks: int = 8) -> float:
     """Combinatorially Symmetric Cross-Validation (C(S, S/2) = 70 splits) OOS failure probability."""
-    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().sort_index().to_numpy(dtype=float)
-    if len(r) < n_blocks * 5:
+    if np.isinf(excess_ret.to_numpy(dtype=float, na_value=np.nan)).any():
+        return 1.0
+    r = excess_ret.dropna().sort_index().to_numpy(dtype=float)
+    if n_blocks < 4 or n_blocks % 2 or len(r) < n_blocks * 5:
         return 1.0
     blocks = [b for b in np.array_split(r, n_blocks) if len(b) > 2]
     s = len(blocks)
