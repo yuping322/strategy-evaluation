@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from strategy_evaluation._normalize import normalize_date_series
+from strategy_evaluation._normalize import is_finite_number, normalize_date_series
 from strategy_evaluation.bundle.reference import ReferenceBundle
 from strategy_evaluation.contracts.card import PresetSpec, StrategyCard
 from strategy_evaluation.contracts.factor_manifest import (
@@ -122,9 +122,12 @@ def _detect_empirical_future_columns(market_data: pd.DataFrame) -> list[str]:
     if not extra_cols:
         return []
 
+    if market_data.columns.has_duplicates:
+        return []
     df = market_data[["date", "symbol", "close"] + extra_cols].copy()
-    df["date"] = normalize_date_series(df["date"])
-    df = df.sort_values(["symbol", "date"])
+    df["date"] = normalize_date_series(df["date"], coerce=True)
+    df = df.dropna(subset=["date", "symbol"])
+    df = df.sort_values(["symbol", "date"]).drop_duplicates(subset=["symbol", "date"], keep="last")
     c_num = pd.to_numeric(df["close"], errors="coerce").replace([np.inf, -np.inf], np.nan)
     c_pos = c_num.where(c_num > 0.0)
     df["_c_pos"] = c_pos
@@ -532,6 +535,14 @@ def run_gate1(
     valid_symbols: frozenset[str] | None = None,
 ) -> Gate1Result:
     """Execute Gate 1 checks; any failure is fail-all across the strategy."""
+    if mode not in ("entrypoint", "signals"):
+        raise ValueError(f"Gate 1 mode must be 'entrypoint' or 'signals', got {mode!r}")
+    if not is_finite_number(max_unknown_symbol_weight_share) or not (
+        0.0 <= float(max_unknown_symbol_weight_share) <= 1.0
+    ):
+        raise ValueError(
+            f"max_unknown_symbol_weight_share must be finite in [0, 1], got {max_unknown_symbol_weight_share!r}"
+        )
     reasons: list[str] = []
     warnings: list[str] = []
 

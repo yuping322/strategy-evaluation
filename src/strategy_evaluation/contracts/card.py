@@ -252,6 +252,10 @@ class StrategyCard:
 def _parse_factor_deps(raw_deps: Any) -> tuple[FactorDependency, ...]:
     if not raw_deps:
         return ()
+    if isinstance(raw_deps, str):
+        return (FactorDependency(factor_id=raw_deps, usage="primary"),)
+    if not isinstance(raw_deps, (list, tuple)):
+        return (FactorDependency(factor_id="", usage="invalid"),)
     out: list[FactorDependency] = []
     for item in raw_deps:
         if isinstance(item, str):
@@ -263,6 +267,8 @@ def _parse_factor_deps(raw_deps: Any) -> tuple[FactorDependency, ...]:
                     usage=str(item.get("usage", "primary")),
                 )
             )
+        else:
+            out.append(FactorDependency(factor_id="", usage="invalid"))
     return tuple(out)
 
 
@@ -277,7 +283,11 @@ def _is_saa_nested_schema(raw: dict[str, Any]) -> bool:
 def _extract_feeds(raw: dict[str, Any]) -> tuple[str, ...]:
     top_feeds = raw.get("required_data_feeds")
     if top_feeds:
-        return tuple(str(f) for f in top_feeds if f)
+        if isinstance(top_feeds, str):
+            return (top_feeds.strip(),) if top_feeds.strip() else ()
+        if isinstance(top_feeds, (list, tuple)):
+            return tuple(str(f) for f in top_feeds if f)
+        return ()
     data_blk = raw.get("data")
     if isinstance(data_blk, dict):
         sources = data_blk.get("sources") or []
@@ -298,8 +308,10 @@ def _infer_benchmark(raw: dict[str, Any], feeds: tuple[str, ...]) -> str:
     explicit = raw.get("benchmark")
     if explicit:
         return str(explicit).strip()
-    sig_def = raw.get("signal_definition") if isinstance(raw.get("signal_definition"), dict) else {}
-    params = raw.get("parameters") if isinstance(raw.get("parameters"), dict) else {}
+    raw_sig_def = raw.get("signal_definition")
+    sig_def: dict[str, Any] = raw_sig_def if isinstance(raw_sig_def, dict) else {}
+    raw_params = raw.get("parameters")
+    params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
     hints = " ".join(
         str(x).lower()
         for x in (
@@ -346,7 +358,8 @@ def _parse_presets(data: dict[str, Any], *, is_saa_nested: bool = False) -> tupl
     raw_presets = data.get("presets")
     top_td = data.get("tranche_divisor")
     if top_td is None and is_saa_nested:
-        params_blk = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+        raw_params_blk = data.get("parameters")
+        params_blk: dict[str, Any] = raw_params_blk if isinstance(raw_params_blk, dict) else {}
         td_hint = params_blk.get("tranche_divisor", params_blk.get("n_tranches"))
         if td_hint is not None:
             try:
@@ -422,11 +435,16 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
     is_saa = _is_saa_nested_schema(raw)
     feeds = _extract_feeds(raw)
 
-    rb = raw.get("risk_budget") if isinstance(raw.get("risk_budget"), dict) else {}
-    exec_blk = raw.get("execution") if isinstance(raw.get("execution"), dict) else {}
-    sig_def = raw.get("signal_definition") if isinstance(raw.get("signal_definition"), dict) else {}
-    params_blk = raw.get("parameters") if isinstance(raw.get("parameters"), dict) else {}
-    ev_blk = raw.get("evidence") if isinstance(raw.get("evidence"), dict) else {}
+    raw_rb = raw.get("risk_budget")
+    rb: dict[str, Any] = raw_rb if isinstance(raw_rb, dict) else {}
+    raw_exec_blk = raw.get("execution")
+    exec_blk: dict[str, Any] = raw_exec_blk if isinstance(raw_exec_blk, dict) else {}
+    raw_sig_def = raw.get("signal_definition")
+    sig_def: dict[str, Any] = raw_sig_def if isinstance(raw_sig_def, dict) else {}
+    raw_params_blk = raw.get("parameters")
+    params_blk: dict[str, Any] = raw_params_blk if isinstance(raw_params_blk, dict) else {}
+    raw_ev_blk = raw.get("evidence")
+    ev_blk: dict[str, Any] = raw_ev_blk if isinstance(raw_ev_blk, dict) else {}
 
     # Hold days
     raw_hd = raw.get("hold_days")
@@ -463,7 +481,10 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
     exec_timing = raw.get("execution_timing")
     if not exec_timing:
         entry_model = str(exec_blk.get("entry_model", "")).strip().lower()
-        exec_timing = _ENTRY_MODEL_MAP.get(entry_model, "t_close_to_t1_vwap")
+        if not entry_model:
+            exec_timing = "t_close_to_t1_vwap"
+        else:
+            exec_timing = _ENTRY_MODEL_MAP.get(entry_model, entry_model)
 
     # Signal semantics (auto / target_portfolio / entry_cohort)
     signal_semantics = str(

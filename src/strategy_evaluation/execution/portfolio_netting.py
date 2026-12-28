@@ -30,6 +30,29 @@ class PortfolioOverlay:
     overlap_policy: str = "weighted_sum"  # "weighted_sum" | "max_cap"
     cash_sweep_symbol: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.overlap_policy not in ALLOWED_OVERLAP_POLICIES:
+            raise ValueError(
+                f"Invalid overlap_policy={self.overlap_policy!r}; allowed={ALLOWED_OVERLAP_POLICIES}"
+            )
+        if not is_finite_number(self.max_single_stock_weight) or not (
+            0.0 < float(self.max_single_stock_weight) <= 1.0
+        ):
+            raise ValueError(
+                f"Invalid overlay.max_single_stock_weight={self.max_single_stock_weight!r}; must be finite in (0, 1]"
+            )
+        if not is_finite_number(self.max_industry_weight) or not (
+            0.0 < float(self.max_industry_weight) <= 1.0
+        ):
+            raise ValueError(
+                f"Invalid overlay.max_industry_weight={self.max_industry_weight!r}; must be finite in (0, 1]"
+            )
+        if self.cash_sweep_symbol is not None:
+            if not isinstance(self.cash_sweep_symbol, str) or not self.cash_sweep_symbol.strip():
+                raise ValueError(
+                    f"Invalid overlay.cash_sweep_symbol={self.cash_sweep_symbol!r}; must be non-empty string or None"
+                )
+
 
 @dataclass
 class NettedPortfolioResult:
@@ -70,6 +93,11 @@ def combine_sleeve_weights(
         raise ValueError(
             f"Invalid overlay.max_industry_weight={ov.max_industry_weight!r}; must be finite in (0, 1]"
         )
+    if ov.cash_sweep_symbol is not None:
+        if not isinstance(ov.cash_sweep_symbol, str) or not ov.cash_sweep_symbol.strip():
+            raise ValueError(
+                f"Invalid overlay.cash_sweep_symbol={ov.cash_sweep_symbol!r}; must be non-empty string or None"
+            )
     for sl in sleeves:
         if not is_finite_number(sl.weight) or float(sl.weight) <= 0.0:
             raise ValueError(
@@ -80,12 +108,29 @@ def combine_sleeve_weights(
     all_dates: set[pd.Timestamp] = set()
     all_syms: set[str] = set()
     for sl in sleeves:
+        if not isinstance(sl.weights_df, pd.DataFrame):
+            raise TypeError(
+                f"Sleeve {sl.strategy_id!r} weights_df must be a DataFrame, got {type(sl.weights_df)!r}"
+            )
+        if sl.weights_df.columns.has_duplicates:
+            dup_cols = sl.weights_df.columns[sl.weights_df.columns.duplicated()].unique().tolist()
+            raise ValueError(f"Sleeve {sl.strategy_id!r} contains duplicate column names: {dup_cols}")
         df = normalize_signals_frame(sl.weights_df)
+        missing_sl = [c for c in ("date", "symbol", "weight") if c not in df.columns]
+        if missing_sl:
+            raise ValueError(f"Sleeve {sl.strategy_id!r} missing required columns: {missing_sl}")
         df["date"] = normalize_date_series(df["date"])
         if df["date"].isna().any():
             raise ValueError(f"Sleeve {sl.strategy_id!r} contains unparseable/NaT dates")
+        if not df.empty and (df["symbol"].isna().any() or (df["symbol"].astype(str).str.strip() == "").any()):
+            raise ValueError(f"Sleeve {sl.strategy_id!r} contains null or blank symbol values")
         df["symbol"] = df["symbol"].astype(str)
-        df["weight"] = pd.to_numeric(df["weight"], errors="coerce")
+        raw_w_col = df["weight"]
+        if pd.api.types.is_bool_dtype(raw_w_col) or (
+            raw_w_col.dtype == object and any(isinstance(v, (bool, np.bool_)) for v in raw_w_col)
+        ):
+            raise ValueError(f"Sleeve {sl.strategy_id!r} contains boolean weights")
+        df["weight"] = pd.to_numeric(raw_w_col, errors="coerce")
         if not df.empty:
             w_vals = df["weight"].to_numpy(dtype=float)
             if not np.isfinite(w_vals).all():

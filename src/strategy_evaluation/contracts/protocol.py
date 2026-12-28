@@ -93,6 +93,11 @@ def validate_target_weights_frame(df: pd.DataFrame) -> tuple[pd.DataFrame, list[
         return pd.DataFrame(columns=list(REQUIRED_WEIGHT_COLUMNS)), [
             f"builder must return pandas.DataFrame, got {type(df)!r}"
         ]
+    if df.columns.has_duplicates:
+        dup_cols = df.columns[df.columns.duplicated()].unique().tolist()
+        return pd.DataFrame(columns=list(REQUIRED_WEIGHT_COLUMNS)), [
+            f"target weights frame contains duplicate column names: {dup_cols}"
+        ]
     out = normalize_signals_frame(df)
     missing = [c for c in REQUIRED_WEIGHT_COLUMNS if c not in out.columns]
     if missing:

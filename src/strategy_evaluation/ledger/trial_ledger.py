@@ -13,6 +13,8 @@ from typing import Any
 from strategy_evaluation._normalize import finite_float_or, sanitize_json_value
 from strategy_evaluation.contracts._json import loads_strict_json
 
+ALLOWED_LEDGER_SCOPES = ("strategy", "portfolio")
+
 
 @dataclass(frozen=True)
 class TrialRecord:
@@ -33,6 +35,8 @@ class TrialLedger:
         self.path = Path(path)
 
     def load_records(self, *, scope: str | None = None, family_id: str | None = None) -> list[TrialRecord]:
+        if scope is not None and scope not in ALLOWED_LEDGER_SCOPES:
+            raise ValueError(f"TrialLedger scope must be in {ALLOWED_LEDGER_SCOPES}, got {scope!r}")
         if not self.path.exists():
             return []
         out: list[TrialRecord] = []
@@ -101,6 +105,8 @@ class TrialLedger:
         sharpe: float,
         meta: dict[str, Any] | None = None,
     ) -> TrialRecord:
+        if scope not in ALLOWED_LEDGER_SCOPES:
+            raise ValueError(f"TrialLedger scope must be in {ALLOWED_LEDGER_SCOPES}, got {scope!r}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         rec = TrialRecord(
             timestamp=datetime.now(timezone.utc).isoformat(),

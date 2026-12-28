@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from itertools import combinations
 
@@ -36,15 +37,37 @@ class Gate3Result:
     n_calendar_years: int = 0
 
 
+def _clean_ordered_series(rets: pd.Series) -> pd.Series:
+    """Return finite, chronologically sorted, date-deduplicated return series."""
+    r = rets.replace([np.inf, -np.inf], np.nan).dropna()
+    if r.empty:
+        return r
+    r = r.copy()
+    if isinstance(r.index, pd.DatetimeIndex):
+        r = r[r.index.notna()]
+        r = r.sort_index()
+        if r.index.has_duplicates:
+            r = r[~r.index.duplicated(keep="last")]
+    else:
+        r = r.sort_index()
+        if r.index.has_duplicates:
+            r = r[~r.index.duplicated(keep="last")]
+    return r
+
+
 def _newey_west_alpha(
     excess_ret: pd.Series, factors_5f: pd.DataFrame | None, max_lag: int = 5
 ) -> tuple[float, float]:
-    y = excess_ret.replace([np.inf, -np.inf], np.nan).dropna()
+    y = _clean_ordered_series(excess_ret)
     if len(y) < 30:
         return 0.0, 0.0
+    if factors_5f is not None and factors_5f.columns.has_duplicates:
+        dup_fcols = factors_5f.columns[factors_5f.columns.duplicated()].unique().tolist()
+        raise ValueError(f"pit_factors_5f contains duplicate column names: {dup_fcols}")
     if factors_5f is not None and not factors_5f.empty:
         f_num = factors_5f.select_dtypes(include=[np.number]).replace([np.inf, -np.inf], np.nan).copy()
         f_num.index = normalize_date_index(f_num.index)
+        f_num = f_num[f_num.index.notna()]
         f_num = f_num[~f_num.index.duplicated(keep="last")]
         # Drop all-NaN / sparse / constant factor columns so one broken column never nukes or halves alpha
         valid_f_cols = [
@@ -78,7 +101,8 @@ def _newey_west_alpha(
     resid = yv - xmat @ beta
     n = len(yv)
     xtx_inv = np.linalg.pinv(xmat.T @ xmat)
-    s = (xmat * resid[:, None]).T @ (xmat * resid[:, None])
+    s_hc0 = (xmat * resid[:, None]).T @ (xmat * resid[:, None])
+    s = s_hc0.copy()
     lags = min(max_lag, max(1, n // 10))
     for lag in range(1, lags + 1):
         w = 1.0 - lag / (lags + 1.0)
@@ -89,8 +113,13 @@ def _newey_west_alpha(
     b0 = float(beta[0])
     if not np.isfinite(c00) or not np.isfinite(b0):
         return 0.0, 0.0
-    se_alpha = float(np.sqrt(max(c00, 1e-18)))
-    tstat = float(b0 / se_alpha) if se_alpha > 0 else 0.0
+    if c00 <= 0.0:
+        cov_hc0 = xtx_inv @ s_hc0 @ xtx_inv
+        c00 = float(cov_hc0[0, 0])
+    if not np.isfinite(c00) or c00 <= 1e-18:
+        return float(b0 * 252.0), 0.0
+    se_alpha = float(np.sqrt(c00))
+    tstat = float(b0 / se_alpha) if se_alpha > 0.0 else 0.0
     if not np.isfinite(tstat):
         return 0.0, 0.0
     return float(b0 * 252.0), tstat
@@ -100,7 +129,7 @@ def _cscv_pbo_proxy(excess_ret: pd.Series, n_blocks: int = 8) -> float:
     """Combinatorially Symmetric Cross-Validation (C(S, S/2) = 70 splits) OOS failure probability."""
     if np.isinf(excess_ret.to_numpy(dtype=float, na_value=np.nan)).any():
         return 1.0
-    r = excess_ret.dropna().sort_index().to_numpy(dtype=float)
+    r = _clean_ordered_series(excess_ret).to_numpy(dtype=float)
     if n_blocks < 4 or n_blocks % 2 or len(r) < n_blocks * 5:
         return 1.0
     blocks = [b for b in np.array_split(r, n_blocks) if len(b) > 2]
@@ -123,12 +152,14 @@ def _cscv_pbo_proxy(excess_ret: pd.Series, n_blocks: int = 8) -> float:
 
 def _effective_sample_size_nw(r: np.ndarray, max_lag: int = 5) -> float:
     """Newey-West autocorrelation-adjusted effective sample size."""
-    n = len(r)
+    arr = np.asarray(r, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    n = len(arr)
     if n < 10:
         return float(n)
-    rc = r - r.mean()
+    rc = arr - arr.mean()
     var = float(np.dot(rc, rc))
-    if var <= 1e-18:
+    if not np.isfinite(var) or var <= 1e-18:
         return float(n)
     acf_sum = 0.0
     lags = min(max_lag, n // 5)
@@ -142,16 +173,20 @@ def _effective_sample_size_nw(r: np.ndarray, max_lag: int = 5) -> float:
 
 def _deflated_sharpe_blp(rets: pd.Series, n_trials: int) -> float:
     """Bailey & Lopez de Prado (2014) DSR with skewness, kurtosis, and NW n_eff."""
-    r = rets.replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+    r = _clean_ordered_series(rets).to_numpy(dtype=float)
     if len(r) < 20:
         return 0.0
     std = float(r.std(ddof=1))
-    if std <= 1e-12:
+    if not np.isfinite(std) or std <= 1e-12:
         return 0.0
     sr_daily = float(r.mean() / std)
     n_eff = _effective_sample_size_nw(r)
-    g3 = float(skew(r)) if np.isfinite(skew(r)) else 0.0
-    g4 = float(kurtosis(r, fisher=False)) if np.isfinite(kurtosis(r, fisher=False)) else 3.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        raw_g3 = float(skew(r))
+        raw_g4 = float(kurtosis(r, fisher=False))
+    g3 = raw_g3 if np.isfinite(raw_g3) else 0.0
+    g4 = raw_g4 if np.isfinite(raw_g4) else 3.0
 
     # Floor BLP bracket at 0.50 so extreme positive-skew lottery payoffs (g3*sr ~= 2) cannot collapse se_sr -> 0
     blp_bracket = max(0.50, 1.0 - g3 * sr_daily + ((g4 - 1.0) / 4.0) * (sr_daily**2))
@@ -171,11 +206,14 @@ def _deflated_sharpe_blp(rets: pd.Series, n_trials: int) -> float:
 
 def _block_placebo_pvalue(excess_ret: pd.Series, n_perm: int = 200, block_size: int = 10) -> float:
     """Deterministic sign-flipping block permutation placebo test (seed=0)."""
-    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().sort_index().to_numpy(dtype=float)
+    r = _clean_ordered_series(excess_ret).to_numpy(dtype=float)
     n = len(r)
     if n < 30:
         return 1.0
-    obs_sr = float(r.mean() / (r.std(ddof=1) + 1e-12))
+    obs_std = float(r.std(ddof=1))
+    if not np.isfinite(obs_std) or obs_std <= 1e-12:
+        return 1.0
+    obs_sr = float(r.mean() / obs_std)
     n_blocks = max(1, (n + block_size - 1) // block_size)
     rng = np.random.default_rng(0)
     ge_count = 0
@@ -195,7 +233,9 @@ def _crisis_slice_mdds(rets: pd.Series) -> dict[str, float]:
         return out
     ordered = rets.copy()
     ordered.index = normalize_date_index(ordered.index)
-    ordered = ordered.sort_index()
+    ordered = ordered[ordered.index.notna()].sort_index()
+    if ordered.index.has_duplicates:
+        ordered = ordered[~ordered.index.duplicated(keep="last")]
     for label, (start, end) in CRISIS_WINDOWS.items():
         sl = ordered.loc[start:end]
         if len(sl) >= 10:
@@ -207,9 +247,14 @@ def _exclude_best_year_excess(excess_ret: pd.Series) -> tuple[float, int]:
     r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna()
     if r.empty:
         return 0.0, 0
+    r = r.copy()
     if not isinstance(r.index, pd.DatetimeIndex):
-        r = r.copy()
         r.index = normalize_date_index(r.index)
+    r = r[r.index.notna()].sort_index()
+    if r.index.has_duplicates:
+        r = r[~r.index.duplicated(keep="last")]
+    if r.empty:
+        return 0.0, 0
     yearly = r.groupby(r.index.year).apply(_cum_return)
     n_years = int(len(yearly))
     if n_years <= 1:
@@ -233,7 +278,7 @@ def _exclude_top_k_days_excess(excess_ret: pd.Series) -> tuple[float, int]:
 
 
 def _rolling_decay_status(excess_ret: pd.Series) -> str:
-    r = excess_ret.replace([np.inf, -np.inf], np.nan).dropna().sort_index()
+    r = _clean_ordered_series(excess_ret)
     if len(r) < 120:
         return "HEALTHY"
     tail_60 = r.iloc[-60:]
@@ -270,12 +315,39 @@ def run_gate3(
     max_drawdown_cap: float = 0.45,
 ) -> Gate3Result:
     """Run strategy-level 5F NW Pure Alpha, CSCV PBO, BLP DSR, Placebo, Outlier Jackpot, Crisis Slices & decay."""
+    for _pname, _pval in (
+        ("pbo_cap", pbo_cap),
+        ("min_dsr", min_dsr),
+        ("min_nw_tstat_full", min_nw_tstat_full),
+        ("min_nw_tstat_short", min_nw_tstat_short),
+        ("max_placebo_p_full", max_placebo_p_full),
+        ("max_placebo_p_short", max_placebo_p_short),
+        ("max_drawdown_cap", max_drawdown_cap),
+    ):
+        if not is_finite_number(_pval):
+            raise ValueError(f"run_gate3.{_pname} must be finite, got {_pval!r}")
+    if (
+        not is_finite_number(n_trials)
+        or int(float(n_trials)) != float(n_trials)
+        or int(float(n_trials)) < 1
+    ):
+        raise ValueError(f"run_gate3.n_trials must be integer >= 1, got {n_trials!r}")
+    if (
+        not is_finite_number(min_history_days)
+        or int(float(min_history_days)) != float(min_history_days)
+        or int(float(min_history_days)) < 1
+    ):
+        raise ValueError(f"run_gate3.min_history_days must be integer >= 1, got {min_history_days!r}")
+
     reasons: list[str] = []
     warnings: list[str] = []
 
     ex_sorted = replay.excess_returns_1x.sort_index()
     valid_days = int(ex_sorted.replace([np.inf, -np.inf], np.nan).dropna().shape[0])
     nw_alpha, nw_t = _newey_west_alpha(ex_sorted, pit_factors_5f)
+    if pit_factors_5f is not None and pit_factors_5f.columns.has_duplicates:
+        dup_fcols = pit_factors_5f.columns[pit_factors_5f.columns.duplicated()].unique().tolist()
+        raise ValueError(f"pit_factors_5f contains duplicate column names: {dup_fcols}")
     if pit_factors_5f is not None and not pit_factors_5f.empty:
         f_num_chk = pit_factors_5f.select_dtypes(include=[np.number]).replace([np.inf, -np.inf], np.nan)
         valid_chk_cols = [

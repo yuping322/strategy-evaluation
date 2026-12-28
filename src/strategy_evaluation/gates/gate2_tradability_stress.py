@@ -52,6 +52,28 @@ def run_gate2(
     min_median_positions: float = 3.0,
 ) -> Gate2Result:
     """Evaluate real-market lot-sizing feasibility, 2x friction survival, liquidity, locks, diversification & turnover caps."""
+    for _pname, _pval in (
+        ("min_fill_ratio", min_fill_ratio),
+        ("min_p10_fill_ratio_50w", min_p10_fill_ratio_50w),
+        ("max_non_high_price_lot_small_rate", max_non_high_price_lot_small_rate),
+        ("max_illiquid_weight_share", max_illiquid_weight_share),
+        ("max_next_open_decay_ratio", max_next_open_decay_ratio),
+        ("max_limit_lock_rate", max_limit_lock_rate),
+        ("min_periodic_active_ratio", min_periodic_active_ratio),
+        ("min_periodic_avg_gross", min_periodic_avg_gross),
+        ("min_periodic_panel_coverage", min_periodic_panel_coverage),
+        ("max_single_weight_hard_cap", max_single_weight_hard_cap),
+        ("min_median_positions", min_median_positions),
+    ):
+        if not is_finite_number(_pval) or float(_pval) < 0.0:
+            raise ValueError(f"run_gate2.{_pname} must be finite >= 0, got {_pval!r}")
+    if (
+        not is_finite_number(min_event_active_days)
+        or int(float(min_event_active_days)) != float(min_event_active_days)
+        or int(float(min_event_active_days)) < 0
+    ):
+        raise ValueError(f"run_gate2.min_event_active_days must be integer >= 0, got {min_event_active_days!r}")
+
     reasons: list[str] = []
     warnings: list[str] = []
 

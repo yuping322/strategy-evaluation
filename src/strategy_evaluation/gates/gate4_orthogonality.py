@@ -84,6 +84,27 @@ def run_gate4(
     """Evaluate orthogonal increment against SAA live engines or mark standalone_new_track."""
     if ortho_scope not in ALLOWED_ORTHO_SCOPES:
         raise ValueError(f"Invalid ortho_scope={ortho_scope!r}; allowed={ALLOWED_ORTHO_SCOPES}")
+    if (
+        not is_finite_number(fpe_window_days)
+        or int(float(fpe_window_days)) != float(fpe_window_days)
+        or int(float(fpe_window_days)) < 1
+    ):
+        raise ValueError(f"fpe_window_days must be an integer >= 1, got {fpe_window_days!r}")
+    if not is_finite_number(corr_hard_cap) or not (0.0 < float(corr_hard_cap) <= 1.0):
+        raise ValueError(f"corr_hard_cap must be finite in (0, 1], got {corr_hard_cap!r}")
+    if not is_finite_number(corr_extreme_cap) or not (0.0 < float(corr_extreme_cap) <= 1.0):
+        raise ValueError(f"corr_extreme_cap must be finite in (0, 1], got {corr_extreme_cap!r}")
+    if float(corr_hard_cap) > float(corr_extreme_cap):
+        raise ValueError(
+            f"corr_hard_cap ({corr_hard_cap!r}) must be <= corr_extreme_cap ({corr_extreme_cap!r})"
+        )
+    for _tname, _tval in (
+        ("min_delta_sr_when_corr_high", min_delta_sr_when_corr_high),
+        ("min_delta_mdd_when_corr_high", min_delta_mdd_when_corr_high),
+        ("min_delta_sr_fpe_when_extreme", min_delta_sr_fpe_when_extreme),
+    ):
+        if not is_finite_number(_tval):
+            raise ValueError(f"run_gate4.{_tname} must be finite, got {_tval!r}")
 
     if ortho_scope == "standalone_new_track":
         return Gate4Result(
@@ -109,6 +130,9 @@ def run_gate4(
         warnings.append(f"WARN:BUNDLE_STALE (age_days={reference_bundle.age_days} > 30)")
 
     raw_live = reference_bundle.live_engine_returns
+    if raw_live is not None and raw_live.columns.has_duplicates:
+        dup_lcols = raw_live.columns[raw_live.columns.duplicated()].unique().tolist()
+        raise ValueError(f"live_engine_returns contains duplicate column names: {dup_lcols}")
     live_df = raw_live.select_dtypes(include=[np.number]) if (raw_live is not None and not raw_live.empty) else raw_live
     if live_df is None or live_df.empty or len(live_df.columns) == 0:
         reasons.append("ORTHO_EMPTY_LIVE_BUNDLE: live_engine_returns has no numeric engine columns")
@@ -126,9 +150,11 @@ def run_gate4(
 
     cand = replay.daily_returns_1x.replace([np.inf, -np.inf], np.nan).dropna().copy()
     cand.index = normalize_date_index(cand.index)
+    cand = cand[cand.index.notna()]
     cand = cand[~cand.index.duplicated(keep="last")]
     live_clean = live_df.replace([np.inf, -np.inf], np.nan).copy()
     live_clean.index = normalize_date_index(live_clean.index)
+    live_clean = live_clean[live_clean.index.notna()]
     live_clean = live_clean[~live_clean.index.duplicated(keep="last")]
     joined = pd.concat([cand.rename("__cand__"), live_clean], axis=1, join="inner")
     engine_cols = [c for c in joined.columns if c != "__cand__"]

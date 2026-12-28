@@ -7,7 +7,7 @@ import json
 import math
 import re
 import warnings
-from typing import Any
+from typing import Any, TypeGuard
 
 import numpy as np
 import pandas as pd
@@ -181,7 +181,7 @@ def sanitize_filename_token(raw: str, fallback: str = "INVALID") -> str:
     return cleaned or fallback
 
 
-def is_finite_number(val: Any) -> bool:
+def is_finite_number(val: Any) -> TypeGuard[int | float]:
     """True iff val is a real finite int/float (explicitly rejecting bool/NaN/Inf)."""
     if isinstance(val, (bool, np.bool_)) or val is None:
         return False

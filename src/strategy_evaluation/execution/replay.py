@@ -13,6 +13,7 @@ from strategy_evaluation._normalize import (
     normalize_date_series,
     parse_bool_series,
 )
+from strategy_evaluation.contracts.card import ALLOWED_EXECUTION_TIMINGS
 from strategy_evaluation.contracts.protocol import normalize_signals_frame
 from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
 from strategy_evaluation.execution.sizing import (
@@ -52,6 +53,14 @@ class ReplayConfig:
             val = getattr(self, iname)
             if not is_finite_number(val) or int(float(val)) != float(val) or int(float(val)) < 1:
                 raise ValueError(f"ReplayConfig.{iname} must be integer >= 1, got {val!r}")
+        for bname in ("carry_forward_weights", "enforce_risk_caps"):
+            if not isinstance(getattr(self, bname), bool):
+                raise ValueError(f"ReplayConfig.{bname} must be a bool, got {getattr(self, bname)!r}")
+        if not isinstance(self.execution_timing, str) or self.execution_timing not in ALLOWED_EXECUTION_TIMINGS:
+            raise ValueError(
+                f"ReplayConfig.execution_timing must be in {ALLOWED_EXECUTION_TIMINGS}, "
+                f"got {self.execution_timing!r}"
+            )
 
 
 @dataclass
@@ -111,15 +120,32 @@ class ReplayResult:
 
 def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
     """Pre-pivot market_data once so batch replay across dozens of strategies runs 10x+ faster."""
+    if not isinstance(market_data, pd.DataFrame):
+        raise TypeError(f"market_data must be a pandas.DataFrame, got {type(market_data)!r}")
+    if market_data.columns.has_duplicates:
+        dup_cols = market_data.columns[market_data.columns.duplicated()].unique().tolist()
+        raise ValueError(f"market_data contains duplicate column names: {dup_cols}")
+    missing_cols = [c for c in ("date", "symbol", "close") if c not in market_data.columns]
+    if missing_cols:
+        raise ValueError(f"market_data missing required columns: {missing_cols}")
     md = market_data.copy()
     md["date"] = normalize_date_series(md["date"])
+    if md["date"].isna().any():
+        raise ValueError("market_data contains null/NaT date values")
+    if md["symbol"].isna().any() or (md["symbol"].astype(str).str.strip() == "").any():
+        raise ValueError("market_data contains null or blank symbol values")
     md["symbol"] = md["symbol"].map(canonicalize_a_share_symbol)
     if md.duplicated(subset=["date", "symbol"]).any():
         raise ValueError("market_data contains duplicate (date, symbol) rows")
 
-    for _px_col in ("close", "open", "vwap", "raw_close"):
+    for _px_col in ("close", "open", "vwap", "raw_close", "adv20"):
         if _px_col in md.columns:
-            md[_px_col] = pd.to_numeric(md[_px_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+            if pd.api.types.is_bool_dtype(md[_px_col]) or (
+                md[_px_col].dtype == object and md[_px_col].map(lambda v: isinstance(v, (bool, np.bool_))).any()
+            ):
+                raise ValueError(f"market_data column {_px_col!r} cannot contain boolean values")
+            if _px_col != "adv20":
+                md[_px_col] = pd.to_numeric(md[_px_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
 
     raw_close_piv = md.pivot(index="date", columns="symbol", values="close").sort_index()
     present_mat = raw_close_piv.notna() & (raw_close_piv > 0.0)
@@ -205,7 +231,15 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
 
 
 def _clean_finite_returns(rets: pd.Series) -> pd.Series:
-    return rets.replace([np.inf, -np.inf], np.nan).dropna()
+    cleaned = rets.replace([np.inf, -np.inf], np.nan).dropna()
+    if cleaned.empty:
+        return cleaned
+    if isinstance(cleaned.index, pd.DatetimeIndex):
+        cleaned = cleaned[cleaned.index.notna()]
+        cleaned = cleaned.sort_index()
+        if cleaned.index.has_duplicates:
+            cleaned = cleaned[~cleaned.index.duplicated(keep="last")]
+    return cleaned
 
 
 def _cagr(rets: pd.Series) -> float:
@@ -432,10 +466,27 @@ def run_strategy_replay(
     lup_mat = panel.lup_mat
     ldn_mat = panel.ldn_mat
 
+    if not isinstance(weights_df, pd.DataFrame):
+        raise TypeError(f"weights_df must be a pandas.DataFrame, got {type(weights_df)!r}")
+    if weights_df.columns.has_duplicates:
+        dup_cols = weights_df.columns[weights_df.columns.duplicated()].unique().tolist()
+        raise ValueError(f"weights_df contains duplicate column names: {dup_cols}")
     w_df = normalize_signals_frame(weights_df)
+    missing_w = [c for c in ("date", "symbol", "weight") if c not in w_df.columns]
+    if missing_w:
+        raise ValueError(f"weights_df missing required columns: {missing_w}")
     w_df["date"] = normalize_date_series(w_df["date"])
+    if not w_df.empty and w_df["date"].isna().any():
+        raise ValueError("weights_df contains null/NaT date values")
+    if not w_df.empty and (w_df["symbol"].isna().any() or (w_df["symbol"].astype(str).str.strip() == "").any()):
+        raise ValueError("weights_df contains null or blank symbol values")
     w_df["symbol"] = w_df["symbol"].astype(str)
-    w_df["weight"] = pd.to_numeric(w_df["weight"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    raw_w_ser = w_df["weight"]
+    if pd.api.types.is_bool_dtype(raw_w_ser) or (
+        raw_w_ser.dtype == object and raw_w_ser.map(lambda v: isinstance(v, (bool, np.bool_))).any()
+    ):
+        raise ValueError("weights_df 'weight' column cannot contain boolean values")
+    w_df["weight"] = pd.to_numeric(raw_w_ser, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
     w_raw_mat = (
         w_df.pivot_table(index="date", columns="symbol", values="weight", aggfunc="sum")
         .reindex(index=close_mat.index, columns=close_mat.columns)
@@ -496,8 +547,16 @@ def run_strategy_replay(
 
     # Dynamic benchmark selection (explicit benchmark_returns overrides EW_FullA fallback)
     if cfg.benchmark_returns is not None and len(cfg.benchmark_returns) > 0:
-        b_ser = pd.to_numeric(pd.Series(cfg.benchmark_returns), errors="coerce").replace([np.inf, -np.inf], np.nan)
+        raw_b = pd.Series(cfg.benchmark_returns)
+        if pd.api.types.is_bool_dtype(raw_b) or (
+            raw_b.dtype == object and raw_b.map(lambda v: isinstance(v, (bool, np.bool_))).any()
+        ):
+            raise ValueError("benchmark_returns cannot contain boolean values")
+        b_ser = pd.to_numeric(raw_b, errors="coerce").replace([np.inf, -np.inf], np.nan)
         b_ser.index = normalize_date_index(b_ser.index)
+        if b_ser.index.isna().any():
+            raise ValueError("benchmark_returns index contains null/NaT date values")
+        b_ser = b_ser.sort_index()
         b_ser = b_ser[~b_ser.index.duplicated(keep="last")]
         valid_b_idx = b_ser.dropna().index
         if len(r_1x) >= 20:

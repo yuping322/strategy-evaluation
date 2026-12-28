@@ -33,7 +33,7 @@ from strategy_evaluation.execution.replay import (
     run_strategy_replay,
 )
 from strategy_evaluation.gates.gate3_overfit_alpha import _crisis_slice_mdds
-from strategy_evaluation.gates.gate4_orthogonality import run_gate4
+from strategy_evaluation.gates.gate4_orthogonality import ALLOWED_ORTHO_SCOPES, run_gate4
 from strategy_evaluation.ledger.trial_ledger import TrialLedger
 from strategy_evaluation.passport.report import render_portfolio_passport_md
 from strategy_evaluation.passport.schema import (
@@ -70,9 +70,21 @@ def load_fpe_release_as_profile(
             f"FPE release 'allocations' must be a list, got {type(raw_allocs).__name__}"
         )
     p_dir = Path(passports_dir)
+    raw_allocs = raw.get("allocations")
+    if raw_allocs is not None and not isinstance(raw_allocs, list):
+        raise ValueError(
+            f"FPE release 'allocations' must be a list, got {type(raw_allocs).__name__}"
+        )
     sleeves: list[dict[str, Any]] = []
     for row in alloc_rows:
-        if not isinstance(row, dict) or not row.get("selected", True):
+        if not isinstance(row, dict):
+            continue
+        sel = row.get("selected", True)
+        if not isinstance(sel, bool):
+            raise ValueError(
+                f"FPE release 'selected' must be a bool, got {sel!r} for strategy_id={row.get('strategy_id')!r}"
+            )
+        if not sel:
             continue
         raw_alloc = row.get("allocation", 0.0)
         if not is_finite_number(raw_alloc):
@@ -137,6 +149,14 @@ def evaluate_portfolio(
     enforce_max_portfolio_weight: bool = True,
 ) -> PortfolioPassport:
     """Verify approved presets, run cross-strategy netting & issue PortfolioPassport + locked profile."""
+    if ortho_scope not in ALLOWED_ORTHO_SCOPES:
+        raise ValueError(f"ortho_scope must be in {ALLOWED_ORTHO_SCOPES}, got {ortho_scope!r}")
+    if not isinstance(enforce_max_portfolio_weight, bool):
+        raise ValueError(
+            f"enforce_max_portfolio_weight must be a bool, got {enforce_max_portfolio_weight!r}"
+        )
+    if profile_source is not None and fpe_release_path is not None:
+        raise ValueError("Pass only one of profile_source or fpe_release_path, not both")
     if fpe_release_path is not None:
         profile = load_fpe_release_as_profile(
             fpe_release_path,
@@ -156,6 +176,26 @@ def evaluate_portfolio(
     else:
         raise ValueError("evaluate_portfolio requires either profile_source or fpe_release_path")
 
+    allowed_profile_keys = {
+        "schema_version",
+        "portfolio_id",
+        "overlay",
+        "sleeves",
+        "locked_at",
+        "description",
+        "notes",
+        "name",
+        "version",
+        "max_single_stock_weight",
+        "max_industry_weight",
+        "overlap_policy",
+        "cash_sweep_symbol",
+    }
+    unknown_profile_keys = sorted(set(profile.keys()) - allowed_profile_keys)
+    if unknown_profile_keys:
+        raise ValueError(
+            f"Unknown portfolio profile keys: {unknown_profile_keys}; allowed={sorted(allowed_profile_keys)}"
+        )
     portfolio_id = str(profile.get("portfolio_id", "unnamed_portfolio"))
     if (
         not portfolio_id.strip()
@@ -166,23 +206,36 @@ def evaluate_portfolio(
         or "\x00" in portfolio_id
     ):
         raise ValueError(f"portfolio_id contains forbidden path characters or is blank: {portfolio_id!r}")
-    overlay_cfg = profile.get("overlay") or {}
-    if not isinstance(overlay_cfg, dict):
-        raise ValueError(f"Portfolio overlay must be a mapping, got {type(overlay_cfg).__name__}")
-    raw_msw = overlay_cfg.get("max_single_stock_weight", 0.06)
-    raw_miw = overlay_cfg.get("max_industry_weight", 0.20)
-    raw_pol = str(overlay_cfg.get("overlap_policy", "weighted_sum"))
+    raw_overlay = profile.get("overlay")
+    if raw_overlay is None:
+        overlay_cfg: dict[str, Any] = {}
+    elif isinstance(raw_overlay, dict):
+        overlay_cfg = raw_overlay
+    else:
+        raise ValueError(f"Portfolio overlay must be a mapping, got {type(raw_overlay).__name__}")
+    allowed_overlay_keys = {"max_single_stock_weight", "max_industry_weight", "overlap_policy", "cash_sweep_symbol"}
+    unknown_ov_keys = sorted(set(overlay_cfg.keys()) - allowed_overlay_keys)
+    if unknown_ov_keys:
+        raise ValueError(
+            f"Unknown portfolio overlay keys: {unknown_ov_keys}; allowed={sorted(allowed_overlay_keys)}"
+        )
+    raw_msw = overlay_cfg.get("max_single_stock_weight", profile.get("max_single_stock_weight", 0.06))
+    raw_miw = overlay_cfg.get("max_industry_weight", profile.get("max_industry_weight", 0.20))
+    raw_pol = str(overlay_cfg.get("overlap_policy", profile.get("overlap_policy", "weighted_sum")))
     if not is_finite_number(raw_msw) or not (0.0 < float(raw_msw) <= 1.0):
         raise ValueError(f"overlay.max_single_stock_weight must be in (0, 1], got {raw_msw!r}")
     if not is_finite_number(raw_miw) or not (0.0 < float(raw_miw) <= 1.0):
         raise ValueError(f"overlay.max_industry_weight must be in (0, 1], got {raw_miw!r}")
     if raw_pol not in ALLOWED_OVERLAP_POLICIES:
         raise ValueError(f"overlay.overlap_policy must be in {ALLOWED_OVERLAP_POLICIES}, got {raw_pol!r}")
+    raw_cs = overlay_cfg.get("cash_sweep_symbol", profile.get("cash_sweep_symbol"))
+    if raw_cs is not None and (not isinstance(raw_cs, str) or not raw_cs.strip()):
+        raise ValueError(f"overlay.cash_sweep_symbol must be a non-empty string or None, got {raw_cs!r}")
     overlay = PortfolioOverlay(
         max_single_stock_weight=float(raw_msw),
         max_industry_weight=float(raw_miw),
         overlap_policy=raw_pol,
-        cash_sweep_symbol=overlay_cfg.get("cash_sweep_symbol"),
+        cash_sweep_symbol=raw_cs,
     )
 
     out_dir = Path(output_dir)
@@ -346,7 +399,8 @@ def evaluate_portfolio(
     cal_index = panel.close_mat.index
     for sid, preset, alloc, w_path, p_info in verified_sleeves:
         w_df = pd.read_parquet(w_path)
-        sl_hold = int(p_info.get("replay_hold_days", 1) or 1)
+        raw_sl_hold = p_info.get("replay_hold_days", 1)
+        sl_hold = max(1, int(raw_sl_hold)) if is_finite_number(raw_sl_hold) else 1
         sl_cf = bool(p_info.get("replay_carry_forward", False))
         if (sl_hold > 1 or sl_cf) and not w_df.empty:
             w_tmp = normalize_signals_frame(w_df)

@@ -18,7 +18,7 @@ from strategy_evaluation._normalize import (
     sanitize_filename_token,
 )
 from strategy_evaluation.bundle.reference import ReferenceBundle
-from strategy_evaluation.contracts.card import StrategyCard, compute_logic_sha256
+from strategy_evaluation.contracts.card import PresetSpec, StrategyCard, compute_logic_sha256
 from strategy_evaluation.contracts.factor_manifest import FactorManifest
 from strategy_evaluation.contracts.protocol import (
     StrategyBuilder,
@@ -32,10 +32,10 @@ from strategy_evaluation.execution.replay import (
     prepare_market_panel,
     run_strategy_replay,
 )
-from strategy_evaluation.gates.gate1_contract_causality import run_gate1
+from strategy_evaluation.gates.gate1_contract_causality import Gate1Result, run_gate1
 from strategy_evaluation.gates.gate2_tradability_stress import run_gate2
 from strategy_evaluation.gates.gate3_overfit_alpha import run_gate3
-from strategy_evaluation.gates.gate4_orthogonality import run_gate4
+from strategy_evaluation.gates.gate4_orthogonality import ALLOWED_ORTHO_SCOPES, run_gate4
 from strategy_evaluation.ledger.trial_ledger import TrialLedger
 from strategy_evaluation.passport.report import render_strategy_passport_md
 from strategy_evaluation.passport.schema import (
@@ -147,6 +147,10 @@ def evaluate_strategy(
     """Run Gate 1-5 across all declared presets (<=3), persist weights & issue StrategyPassport."""
     if mode not in ("entrypoint", "signals"):
         raise ValueError(f"mode must be 'entrypoint' or 'signals', got {mode!r}")
+    if ortho_scope not in ALLOWED_ORTHO_SCOPES:
+        raise ValueError(f"ortho_scope must be in {ALLOWED_ORTHO_SCOPES}, got {ortho_scope!r}")
+    if not isinstance(carry_forward_weights, bool):
+        raise ValueError(f"carry_forward_weights must be a bool, got {carry_forward_weights!r}")
     if market_data is None and prepared_panel is None:
         raise ValueError("Either market_data or prepared_panel must be provided")
     if mode == "entrypoint" and market_data is None:
@@ -236,7 +240,7 @@ def evaluate_strategy(
 
     # Phase 1: Run Gate 1 across ALL presets first so any Gate 1 fail-all prevents orphaned
     # weights/returns files or contradictory PASS ledger entries for earlier presets.
-    phase1_passed: list[tuple[object, pd.DataFrame, object]] = []
+    phase1_passed: list[tuple[PresetSpec, pd.DataFrame, Gate1Result]] = []
     for preset in card.presets:
         if mode == "entrypoint":
             assert builder is not None

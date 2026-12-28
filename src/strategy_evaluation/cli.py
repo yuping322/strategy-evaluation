@@ -53,13 +53,12 @@ def _load_market_data_from_args(args: argparse.Namespace) -> pd.DataFrame:
             )
     if getattr(args, "market_data", None):
         df = _read_frame(args.market_data)
-        start_d = getattr(args, "start_date", None)
-        end_d = getattr(args, "end_date", None)
-        if (start_d or end_d) and "date" in df.columns:
-            dt = normalize_date_series(df["date"])
+        date_col = "date" if "date" in df.columns else ("trade_date" if "trade_date" in df.columns else None)
+        if (start_d or end_d) and date_col is not None:
+            dt = normalize_date_series(df[date_col])
             if start_d:
                 df = df[dt >= normalize_scalar_timestamp(start_d)]
-                dt = normalize_date_series(df["date"])
+                dt = normalize_date_series(df[date_col])
             if end_d:
                 df = df[dt <= normalize_scalar_timestamp(end_d)]
             df = df.reset_index(drop=True)
@@ -226,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         md = _load_market_data_from_args(args)
         bench_ret, bench_name = _load_benchmark_from_args(args, default_benchmark=None)
         bundle = load_reference_bundle(args.bundle_dir) if args.bundle_dir else None
-        pp = evaluate_portfolio(
+        port_pp = evaluate_portfolio(
             profile_source=args.profile,
             fpe_release_path=args.fpe_release,
             passports_dir=args.passports_dir,
@@ -242,16 +241,16 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 sanitize_json_value(
                     {
-                        "portfolio_id": pp.portfolio_id,
-                        "verdict": pp.verdict,
-                        "netting_savings_ratio": pp.netting_savings_ratio,
+                        "portfolio_id": port_pp.portfolio_id,
+                        "verdict": port_pp.verdict,
+                        "netting_savings_ratio": port_pp.netting_savings_ratio,
                     }
                 ),
                 ensure_ascii=False,
                 allow_nan=False,
             )
         )
-        return 0 if pp.verdict == "PASS" else 2
+        return 0 if port_pp.verdict == "PASS" else 2
 
     if args.command == "export-fpe":
         bundle_out = export_passports_for_fpe(

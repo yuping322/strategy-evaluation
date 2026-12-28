@@ -54,9 +54,9 @@ def board_lot_rule(symbol: str) -> BoardLotRule:
 
 def round_buy_shares(symbol: str, target_notional: float, price: float) -> tuple[int, str | None]:
     """Round target notional into valid A-share buy shares for the symbol's board."""
-    if not math.isfinite(price) or price <= 0.0:
+    if not is_finite_number(price) or float(price) <= 0.0:
         return 0, "INVALID_PRICE"
-    if not math.isfinite(target_notional) or target_notional <= 0.0:
+    if not is_finite_number(target_notional) or float(target_notional) <= 0.0:
         return 0, None
     rule = board_lot_rule(symbol)
     raw_shares = math.floor(math.nextafter(target_notional / price, math.inf))
@@ -76,10 +76,17 @@ def compute_commission(
     stamp_duty_rate: float = 0.0005,
 ) -> float:
     """Compute A-share trading fee with 5 RMB minimum commission + sell stamp duty."""
-    if notional <= 0.0 or not math.isfinite(notional):
+    if not is_finite_number(commission_rate) or float(commission_rate) < 0.0:
+        raise ValueError(f"commission_rate must be finite >= 0, got {commission_rate!r}")
+    if not is_finite_number(min_commission) or float(min_commission) < 0.0:
+        raise ValueError(f"min_commission must be finite >= 0, got {min_commission!r}")
+    if not is_finite_number(stamp_duty_rate) or float(stamp_duty_rate) < 0.0:
+        raise ValueError(f"stamp_duty_rate must be finite >= 0, got {stamp_duty_rate!r}")
+    if not is_finite_number(notional) or float(notional) <= 0.0:
         return 0.0
-    comm = max(min_commission, notional * commission_rate)
-    duty = (notional * stamp_duty_rate) if is_sell else 0.0
+    notional_f = float(notional)
+    comm = max(float(min_commission), notional_f * float(commission_rate))
+    duty = (notional_f * float(stamp_duty_rate)) if is_sell else 0.0
     return float(comm + duty)
 
 
@@ -96,12 +103,22 @@ def apply_weight_caps(
     are also capped as their own bucket at ``max_industry_weight`` so strategies cannot
     bypass industry concentration limits via ``UNKNOWN`` stocks.
     """
+    if not is_finite_number(max_single_stock_weight) or not (0.0 < float(max_single_stock_weight) <= 1.0):
+        raise ValueError(
+            f"max_single_stock_weight must be finite in (0, 1], got {max_single_stock_weight!r}"
+        )
+    if not is_finite_number(max_industry_weight) or not (0.0 < float(max_industry_weight) <= 1.0):
+        raise ValueError(
+            f"max_industry_weight must be finite in (0, 1], got {max_industry_weight!r}"
+        )
+    max_sw = float(max_single_stock_weight)
+    max_iw = float(max_industry_weight)
     clipped = {
-        sym: min(max(0.0, float(w)), max_single_stock_weight)
+        sym: min(max(0.0, float(w)), max_sw)
         for sym, w in target_weights.items()
         if is_finite_number(w) and float(w) > 0.0
     }
-    if not has_known_industries(industries) or max_industry_weight >= 1.0:
+    if not has_known_industries(industries) or max_iw >= 1.0:
         out = clipped
     else:
         assert industries is not None
@@ -114,8 +131,8 @@ def apply_weight_caps(
         for sym, w in clipped.items():
             ind = canonical_industry_bucket(industries.get(sym))
             tot = ind_totals.get(ind, 0.0)
-            if tot > max_industry_weight and tot > 0.0:
-                out[sym] = w * (max_industry_weight / tot)
+            if tot > max_iw and tot > 0.0:
+                out[sym] = w * (max_iw / tot)
             else:
                 out[sym] = w
 
@@ -143,14 +160,32 @@ def size_target_portfolio(
     """Convert target weights into exact A-share lots and fill diagnostics."""
     if not is_finite_number(cash) or float(cash) <= 0.0:
         return SizingResult({}, {}, 0.0, {}, 0.0, 0.0)
-    td = max(1, int(tranche_divisor))
+    if (
+        not is_finite_number(tranche_divisor)
+        or int(float(tranche_divisor)) != float(tranche_divisor)
+        or int(float(tranche_divisor)) < 1
+    ):
+        raise ValueError(f"tranche_divisor must be an integer >= 1, got {tranche_divisor!r}")
+    if not is_finite_number(cash_buffer) or not (0.0 <= float(cash_buffer) < 1.0):
+        raise ValueError(f"cash_buffer must be finite in [0, 1), got {cash_buffer!r}")
+    if not is_finite_number(max_single_stock_weight) or not (0.0 < float(max_single_stock_weight) <= 1.0):
+        raise ValueError(
+            f"max_single_stock_weight must be finite in (0, 1], got {max_single_stock_weight!r}"
+        )
+    if not is_finite_number(max_industry_weight) or not (0.0 < float(max_industry_weight) <= 1.0):
+        raise ValueError(f"max_industry_weight must be finite in (0, 1], got {max_industry_weight!r}")
+    if not is_finite_number(commission_rate) or float(commission_rate) < 0.0:
+        raise ValueError(f"commission_rate must be finite >= 0, got {commission_rate!r}")
+    if not is_finite_number(min_commission) or float(min_commission) < 0.0:
+        raise ValueError(f"min_commission must be finite >= 0, got {min_commission!r}")
+    td = int(float(tranche_divisor))
     capped = apply_weight_caps(
         target_weights,
         industries,
         max_single_stock_weight=max_single_stock_weight,
         max_industry_weight=max_industry_weight,
     )
-    deployable_cash = cash * (1.0 - max(0.0, min(0.5, cash_buffer))) / td
+    deployable_cash = float(cash) * (1.0 - float(cash_buffer)) / td
     intended_notional = sum(deployable_cash * w for w in capped.values())
     if intended_notional <= 0.0:
         return SizingResult({}, {}, 1.0, {}, 0.0, 0.0)

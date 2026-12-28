@@ -10,7 +10,7 @@ from typing import Any
 
 import pandas as pd
 
-from strategy_evaluation._normalize import normalize_date_index
+from strategy_evaluation._normalize import is_finite_number, normalize_date_index
 from strategy_evaluation.contracts._json import loads_strict_json
 
 DEFAULT_BUNDLE_TTL_DAYS = 30
@@ -47,9 +47,14 @@ def _read_table(base_dir: Path, stem: str) -> pd.DataFrame:
         raise BundleMissingError(
             f"Missing {stem}.parquet (or .csv) in reference bundle directory: {base_dir}"
         )
+    if df.columns.has_duplicates:
+        dup_cols = df.columns[df.columns.duplicated()].unique().tolist()
+        raise ValueError(f"Reference bundle table {stem!r} contains duplicate column names: {dup_cols}")
     if "date" in df.columns:
         df = df.set_index("date")
     df.index = normalize_date_index(df.index)
+    if df.index.isna().any():
+        raise ValueError(f"Reference bundle table {stem!r} contains unparseable/NaT date index values")
     df = df.sort_index()
     return df[~df.index.duplicated(keep="last")]
 
@@ -61,6 +66,9 @@ def load_reference_bundle(
     ttl_days: int = DEFAULT_BUNDLE_TTL_DAYS,
 ) -> ReferenceBundle:
     """Load read-only live_reference_bundle exported by SAA Paper CI."""
+    if not is_finite_number(ttl_days) or int(float(ttl_days)) != float(ttl_days) or int(float(ttl_days)) < 0:
+        raise ValueError(f"ttl_days must be an integer >= 0, got {ttl_days!r}")
+    ttl_days = int(ttl_days)
     resolved = bundle_dir or os.environ.get(ENV_BUNDLE_DIR)
     if not resolved:
         raise BundleMissingError(

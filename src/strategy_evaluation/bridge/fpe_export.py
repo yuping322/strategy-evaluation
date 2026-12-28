@@ -70,6 +70,13 @@ def export_passports_for_fpe(
     allow_active_override: bool = False,
 ) -> FpeExportBundle:
     """Verify PASS strategy passports and emit FPE STRATEGY_BUDGET + STOCK_TARGET inputs."""
+    for bname, bval in (
+        ("verify_weights", verify_weights),
+        ("fail_on_invalid", fail_on_invalid),
+        ("allow_active_override", allow_active_override),
+    ):
+        if not isinstance(bval, bool):
+            raise ValueError(f"{bname} must be a bool, got {bval!r}")
     if approval_state not in ALLOWED_APPROVAL_STATES:
         raise ValueError(
             f"approval_state={approval_state!r} not in allowed={ALLOWED_APPROVAL_STATES}"
@@ -335,7 +342,9 @@ def export_passports_for_fpe(
         pnl_all["trade_date"] = normalize_date_series(pnl_all["trade_date"], coerce=True)
         pnl_all = pnl_all.dropna(subset=["trade_date"])
         pnl_all = pnl_all[pnl_all["net_return"].apply(is_finite_number)]
-        pnl_all = pnl_all.drop_duplicates(subset=["trade_date", "strategy_id"], keep="last")
+        pnl_all = pnl_all.sort_values(["strategy_id", "trade_date"]).drop_duplicates(
+            subset=["trade_date", "strategy_id"], keep="last"
+        )
         # Align to common trading calendar across exported strategies so FPE RunBundle is immediately runnable
         date_counts = pnl_all.groupby("trade_date")["strategy_id"].nunique()
         common_dates = date_counts[date_counts == pnl_all["strategy_id"].nunique()].index

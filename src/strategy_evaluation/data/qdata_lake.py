@@ -145,6 +145,9 @@ def load_qdata_table(
     as_of: str | pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Load a partitioned ZSTD Parquet table from Shared_Quant_Market_Data_FullA with partition pruning & strict PIT."""
+    if start_date is not None and end_date is not None:
+        if _normalize_scalar_ts(start_date) > _normalize_scalar_ts(end_date):
+            raise ValueError(f"start_date ({start_date!r}) must be <= end_date ({end_date!r})")
     resolved = resolve_qdata_root(qdata_root)
     if not resolved:
         raise QDataLakeError(
@@ -174,6 +177,10 @@ def load_qdata_table(
             files = _prune_partition_files(all_files, start_date=start_date, end_date=end_date, as_of=as_of)
             df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
 
+    if df.columns.has_duplicates:
+        dup_cols = df.columns[df.columns.duplicated()].unique().tolist()
+        raise ValueError(f"qdata table {table_name!r} contains duplicate column names: {dup_cols}")
+
     # Normalize symbol column (drop null/blank rows rather than turning NaN into ghost 'NAN' symbol)
     for col in ("symbol", "ts_code", "stock_code", "etf_code", "index_code"):
         if col in df.columns:
@@ -183,10 +190,11 @@ def load_qdata_table(
             df = df.dropna(subset=["symbol"])
             break
 
-    # Normalize trade_date / date column
+    # Normalize trade_date / date column (drop unparseable/NaT date rows)
     for dcol in ("date", "trade_date"):
         if dcol in df.columns:
             df["date"] = _normalize_date_col(df[dcol])
+            df = df.dropna(subset=["date"])
             break
 
     # Strict PIT guard on announcement/known_at dates if present
