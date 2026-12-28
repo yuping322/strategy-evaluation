@@ -146,17 +146,30 @@ def export_passports_for_fpe(
         family_id = str(raw.get("family_id") or sid)
         logic_sha = str(raw.get("logic_sha256") or "")
         weights_sha = str(p_info.get("weights_sha256") or "")
-        max_w = float(raw.get("max_portfolio_weight") or 0.25)
+        raw_max_w = raw.get("max_portfolio_weight")
+        if raw_max_w is None:
+            max_w = 0.25
+        elif is_finite_number(raw_max_w) and 0.0 < float(raw_max_w) <= 1.0:
+            max_w = float(raw_max_w)
+        else:
+            err_msg = f"invalid max_portfolio_weight={raw_max_w!r}; must be finite in (0, 1]"
+            if fail_on_invalid:
+                raise ValueError(f"Invalid strategy passport {sid!r}: {err_msg}")
+            skipped[sid] = [err_msg]
+            continue
         rec_range = raw.get("recommended_weight_range") or [0.0, max_w]
         if isinstance(rec_range, (list, tuple)) and len(rec_range) == 2 and is_finite_number(rec_range[1]) and float(rec_range[1]) > 0:
             effective_max_w = min(max_w, float(rec_range[1]))
         else:
             effective_max_w = max_w
 
-        q_funcs = list(raw.get("qualified_functions") or ["RETURN"])
+        raw_qf = raw.get("qualified_functions")
+        q_funcs = list(raw_qf) if isinstance(raw_qf, (list, tuple)) and raw_qf else ["RETURN"]
         impl_form = str(raw.get("implementation_form") or "STANDALONE")
-        style_groups = list(raw.get("style_groups") or [])
-        horizons = list(raw.get("approved_horizons") or ["5D", "20D"])
+        raw_sg = raw.get("style_groups")
+        style_groups = list(raw_sg) if isinstance(raw_sg, (list, tuple)) else []
+        raw_hz = raw.get("approved_horizons")
+        horizons = list(raw_hz) if isinstance(raw_hz, (list, tuple)) and raw_hz else ["5D", "20D"]
         max_cap_cny = raw.get("max_gross_capacity_cny")
         issued_at = str(raw.get("issued_at") or known_at_iso)
         expires_at = raw.get("expires_at")
@@ -165,7 +178,13 @@ def export_passports_for_fpe(
         ret_path_raw = p_info.get("returns_path")
         if ret_path_raw:
             r_path, r_err = _resolve_contained_path(pp_path.parent, str(ret_path_raw))
-            if r_err is None and r_path is not None and r_path.exists():
+            if r_err is not None or r_path is None:
+                err_msg = f"invalid returns_path {ret_path_raw!r}: {r_err}"
+                if fail_on_invalid:
+                    raise ValueError(f"Invalid returns artifact for {sid!r}: {err_msg}")
+                skipped[sid] = [err_msg]
+                continue
+            if r_path.exists():
                 try:
                     rdf = pd.read_parquet(r_path)
                 except Exception as exc:

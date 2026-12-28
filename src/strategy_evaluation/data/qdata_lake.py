@@ -352,7 +352,8 @@ def load_qdata_market_panel(
                     amount_cny = amt
                     shares_vol = vol
                 if "vwap" not in daily.columns:
-                    raw_vwap = np.where(shares_vol > 0.0, amount_cny / shares_vol, daily["raw_close"])
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        raw_vwap = np.where(shares_vol > 0.0, amount_cny / shares_vol, daily["raw_close"])
                     if {"low", "high"}.issubset(daily.columns):
                         raw_vwap = np.clip(raw_vwap, daily["low"], daily["high"])
                     daily["vwap"] = raw_vwap
@@ -442,7 +443,7 @@ def load_qdata_market_panel(
         candidates = list(dict.fromkeys((basic_table, "stock_info", "meta/stock_info", "fulla_stock_info")))
         for bt in candidates:
             try:
-                basic = load_qdata_table(qdata_root, bt, as_of=as_of, _client=client)
+                basic = load_qdata_table(qdata_root, bt, end_date=end_date, as_of=as_of, _client=client)
                 if {"symbol", "industry"}.issubset(basic.columns):
                     b_clean = basic.dropna(subset=["industry"])
                     if "date" in b_clean.columns:

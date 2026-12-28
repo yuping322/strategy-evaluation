@@ -168,9 +168,14 @@ def evaluate_strategy(
     ledger = TrialLedger(ledger_path)
     prior_trials = ledger.count_trials(scope="strategy", family_id=card.effective_family_id)
     prior_global_trials = ledger.count_global_trials(scope="strategy")
-    logic_sha = compute_logic_sha256(builder, card)
-
     card_errs = card.validate()
+    if card_errs:
+        try:
+            logic_sha = compute_logic_sha256(builder, card)
+        except ValueError:
+            logic_sha = ""
+    else:
+        logic_sha = compute_logic_sha256(builder, card)
     now_dt = datetime.now(timezone.utc)
     exp_dt = now_dt + timedelta(days=passport_ttl_days)
     bundle_ver = reference_bundle.bundle_version if reference_bundle else "standalone"

@@ -3753,3 +3753,397 @@ def test_c103_gate3_short_window_single_day_windfall_masking_slow_bleed() -> Non
     g3 = run_gate3(replay=dummy_replay, pit_factors_5f=None, n_trials=1)
     assert not g3.passed
     assert any("OUTLIER_JACKPOT_DEPENDENCE" in r for r in g3.reasons)
+
+
+def test_c104_qdata_snapshot_strict_json_and_path_traversal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """C104: qdata v2 publication() must enforce RFC 8259 strict JSON, reject non-object roots, and block '.'/'..'/'\x00' snapshot IDs."""
+    pytest.importorskip("qdata", minversion="2.0")
+    from strategy_evaluation.data._qdata_snapshot import publication
+
+    monkeypatch.delenv("QDATA_SNAPSHOT_ID", raising=False)
+    snap_dir = tmp_path / "snapshots"
+    snap_dir.mkdir()
+
+    # 1) Path traversal / dot-segment / null-byte snapshot IDs must raise ValueError cleanly
+    for bad_sid in (".", "..", "a\x00b", "../escape"):
+        (snap_dir / "CURRENT").write_text(bad_sid, encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid qdata snapshot id"):
+            publication(tmp_path)
+
+    # 2) Valid COMMITTED manifest containing NaN violates RFC 8259 and must be rejected
+    (snap_dir / "CURRENT").write_text("snap_nan", encoding="utf-8")
+    (snap_dir / "snap_nan.json").write_text(
+        '{"snapshot_id": "snap_nan", "status": "COMMITTED", "partitions": [{"rows": NaN}]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"Non-(?:finite|standard) JSON constant"):
+        publication(tmp_path)
+
+    # 3) Non-dict JSON root must raise ValueError cleanly (never AttributeError)
+    (snap_dir / "CURRENT").write_text("snap_list", encoding="utf-8")
+    (snap_dir / "snap_list.json").write_text('[1, 2, 3]', encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid qdata publication"):
+        publication(tmp_path)
+
+
+def test_c105_qdata_market_panel_forwards_end_date_to_basic_and_zero_vol_vwap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C105: load_qdata_market_panel must forward end_date to basic_table (for qdata v2 PIT cutoffs) and compute vwap without RuntimeWarning on zero-volume bars."""
+    import strategy_evaluation.data.qdata_lake as ql
+
+    daily_dir = tmp_path / "market_data" / "daily" / "stock_daily"
+    daily_dir.mkdir(parents=True)
+    meta_dir = tmp_path / "market_data" / "meta" / "stock_basic"
+    meta_dir.mkdir(parents=True)
+
+    dates = pd.bdate_range("2024-01-02", periods=5)
+    pd.DataFrame(
+        {
+            "date": dates,
+            "symbol": ["000001.SZ"] * 5,
+            "open": [10.0] * 5,
+            "high": [10.5] * 5,
+            "low": [9.5] * 5,
+            "close": [10.0] * 5,
+            "amount": [100000.0, 0.0, 100000.0, 0.0, 100000.0],
+            "volume": [10000.0, 0.0, 10000.0, 0.0, 10000.0],
+            "adjust": ["none"] * 5,
+        }
+    ).to_parquet(daily_dir / "2024.parquet")
+    pd.DataFrame({"symbol": ["000001.SZ"], "industry": ["Bank"]}).to_parquet(meta_dir / "basic.parquet")
+
+    seen_basic_end_dates: list[str | None] = []
+    orig_load = ql.load_qdata_table
+
+    def spy_load(qdata_root, table_name, **kwargs):
+        if table_name == "stock_basic":
+            seen_basic_end_dates.append(kwargs.get("end_date"))
+        return orig_load(qdata_root, table_name, **kwargs)
+
+    monkeypatch.setattr(ql, "load_qdata_table", spy_load)
+    panel = ql.load_qdata_market_panel(
+        tmp_path,
+        basic_table="stock_basic",
+        adj_table=None,
+        end_date="2024-01-08",
+    )
+    assert seen_basic_end_dates == ["2024-01-08"]
+    assert panel["industry"].tolist() == ["Bank"] * len(panel)
+    assert panel["vwap"].notna().all()
+
+
+def test_c106_strategy_card_rejects_float_ints_and_nan_params_without_crash(tmp_path: Path) -> None:
+    """C106: load_strategy_card + validate() must reject non-integer hold_days/tranche_divisor and NaN preset params cleanly without crashing evaluate_strategy."""
+    from strategy_evaluation.contracts.card import load_strategy_card
+    from strategy_evaluation.gates.runner import evaluate_strategy
+
+    bad_card = load_strategy_card(
+        {
+            "strategy_id": "c106_bad_card",
+            "track": "low_freq",
+            "rebalance_type": "event",
+            "execution_timing": "t_close_to_t1_vwap",
+            "required_data_feeds": ["stock_daily"],
+            "max_portfolio_weight": 0.25,
+            "signal_origin": "non_factor",
+            "hold_days": 1.5,
+            "presets": [{"name": "p1", "tranche_divisor": 2.5, "params": {"k": float("nan")}}],
+        }
+    )
+    errs = bad_card.validate()
+    assert any("hold_days" in e for e in errs)
+    assert any("tranche_divisor" in e for e in errs)
+    assert any("non-finite" in e for e in errs)
+
+    # evaluate_strategy must emit a clean REJECT passport (never crash in compute_logic_sha256)
+    dummy_md = pd.DataFrame(
+        {"date": pd.bdate_range("2024-01-02", periods=3), "symbol": ["000001.SZ"] * 3, "close": [10.0] * 3}
+    )
+    pp = evaluate_strategy(
+        card=bad_card,
+        market_data=dummy_md,
+        mode="signals",
+        signals_df=pd.DataFrame(columns=["date", "symbol", "weight"]),
+        ortho_scope="standalone_new_track",
+        output_dir=tmp_path / "out",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    assert pp.verdict == "REJECT"
+    assert (tmp_path / "out" / "c106_bad_card_passport.json").exists()
+
+
+def test_c107_factor_manifest_rejects_bool_and_float_optional_numeric_fields() -> None:
+    """C107: load_factor_manifest must fail closed on boolean icir/q_value/eval_window_days or non-integer float eval_window_days."""
+    from strategy_evaluation.contracts.factor_manifest import load_factor_manifest
+
+    base_entry = {"route": "MAIN_POOL", "direction": 1, "best_horizon": 5, "gate6_pass": True}
+    for bad_field, bad_val in (
+        ("icir", True),
+        ("q_value", False),
+        ("gate7_retention", True),
+        ("eval_window_days", True),
+        ("eval_window_days", 12.5),
+    ):
+        with pytest.raises(ValueError):
+            load_factor_manifest(
+                {
+                    "schema_version": "factor_manifest/1.0",
+                    "factors": {"f1": {**base_entry, bad_field: bad_val}},
+                }
+            )
+
+
+def test_c108_gate1_catches_1day_and_3day_lookahead_and_asof_sniffer() -> None:
+    """C108: Gate 1 causality must catch 1-date lookahead and 3-date as_of-sniffing future-suffix cheaters."""
+    from strategy_evaluation.contracts.card import PresetSpec, StrategyCard
+    from strategy_evaluation.contracts.protocol import StrategyContext
+    from strategy_evaluation.gates.gate1_contract_causality import run_gate1
+
+    dates = pd.bdate_range("2024-01-02", periods=60)
+    md = pd.DataFrame(
+        [
+            {
+                "date": d,
+                "symbol": s,
+                "open": 10.0 + 0.1 * idx,
+                "close": 10.0 + 0.1 * idx,
+                "high": 10.5 + 0.1 * idx,
+                "low": 9.5 + 0.1 * idx,
+                "amount": 1e7,
+                "volume": 1e6,
+            }
+            for idx, d in enumerate(dates)
+            for s in ("000001.SZ", "000002.SZ")
+        ]
+    )
+    card = StrategyCard(
+        strategy_id="c108_1day_la",
+        family_id="c108",
+        track="mid_freq",
+        rebalance_type="event",
+        execution_timing="t_close_to_t1_open",
+        required_data_feeds=("daily_ohlcv",),
+        max_portfolio_weight=0.25,
+        signal_origin="non_factor",
+        presets=(PresetSpec(name="default", params={}),),
+    )
+
+    # 1-date lookahead cheater
+    def evil_1day(ctx: StrategyContext) -> pd.DataFrame:
+        df = ctx.market_data
+        last_close = float(df.sort_values("date")["close"].iloc[-1])
+        first_date = df["date"].min()
+        w = 0.5 if last_close > 12.0 else 0.1
+        return pd.DataFrame({"date": [first_date], "symbol": ["000001.SZ"], "weight": [w]})
+
+    w1 = evil_1day(StrategyContext(market_data=md, as_of=None, preset_params={}, card=card))
+    res1 = run_gate1(card=card, preset=card.presets[0], weights_df=w1, market_data=md, mode="entrypoint", builder=evil_1day)
+    assert not res1.passed
+    assert any("LOOKAHEAD" in r for r in res1.reasons)
+
+    # 3-date as_of-sniffer cheater (only peeks when as_of is None, emits 3 dates)
+    def evil_3day_sniffer(ctx: StrategyContext) -> pd.DataFrame:
+        df = ctx.market_data.sort_values("date")
+        uniq = sorted(df["date"].unique())
+        pick = uniq[:3]
+        if ctx.as_of is None and len(uniq) > 5:
+            future_mean = float(df[df["date"] == uniq[-1]]["close"].mean())
+            w = 0.55 if future_mean > 15.8 else 0.25
+        else:
+            w = 0.55
+        return pd.DataFrame({"date": pick, "symbol": ["000001.SZ"] * len(pick), "weight": [w] * len(pick)})
+
+    w3 = evil_3day_sniffer(StrategyContext(market_data=md, as_of=None, preset_params={}, card=card))
+    res3 = run_gate1(
+        card=card, preset=card.presets[0], weights_df=w3, market_data=md, mode="entrypoint", builder=evil_3day_sniffer
+    )
+    assert not res3.passed
+    assert any("LOOKAHEAD_FUTURE_PERTURBATION" in r for r in res3.reasons)
+
+
+def test_c109_fpe_export_rejects_returns_path_traversal_and_invalid_max_weight(tmp_path: Path) -> None:
+    """C109: export_passports_for_fpe must fail closed on returns_path traversal and invalid max_portfolio_weight."""
+    from datetime import datetime, timedelta, timezone
+
+    from strategy_evaluation.bridge.fpe_export import export_passports_for_fpe
+    from strategy_evaluation.passport.schema import compute_passport_sha256
+
+    now = datetime.now(timezone.utc)
+    base_pp = {
+        "schema_version": "strategy_passport/1.0",
+        "verdict": "PASS",
+        "mode": "entrypoint",
+        "strategy_id": "s_trav",
+        "family_id": "fam",
+        "track": "low_freq",
+        "logic_sha256": "a" * 64,
+        "approved_presets": ["p1"],
+        "rejected_presets": {},
+        "preset_results": {
+            "p1": {
+                "preset": "p1",
+                "passed": True,
+                "weights_path": "s_trav_p1_weights.parquet",
+                "weights_sha256": "b" * 64,
+                "returns_path": "../../etc/passwd",
+            }
+        },
+        "max_portfolio_weight": 0.25,
+        "qualified_functions": "RETURN",
+        "issued_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=30)).isoformat(),
+    }
+    base_pp["passport_sha256"] = compute_passport_sha256(base_pp)
+    pp_dir = tmp_path / "passports"
+    pp_dir.mkdir()
+    (pp_dir / "s_trav_passport.json").write_text(json.dumps(base_pp, allow_nan=False), encoding="utf-8")
+
+    # Even with verify_weights=False, returns_path traversal must fail closed
+    with pytest.raises(ValueError, match="returns_path|Invalid returns artifact|No valid PASS"):
+        export_passports_for_fpe(
+            passports_dir=pp_dir,
+            output_dir=tmp_path / "out1",
+            verify_weights=False,
+            fail_on_invalid=True,
+        )
+
+    # Boolean max_portfolio_weight must also fail closed
+    bad_w_pp = dict(base_pp)
+    bad_w_pp["strategy_id"] = "s_boolw"
+    bad_w_pp["max_portfolio_weight"] = True
+    bad_w_pp["preset_results"] = {
+        "p1": {
+            "preset": "p1",
+            "passed": True,
+            "weights_path": "s_boolw_p1_weights.parquet",
+            "weights_sha256": "b" * 64,
+        }
+    }
+    bad_w_pp["passport_sha256"] = compute_passport_sha256(bad_w_pp)
+    pp_dir2 = tmp_path / "passports2"
+    pp_dir2.mkdir()
+    (pp_dir2 / "s_boolw_passport.json").write_text(json.dumps(bad_w_pp, allow_nan=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="max_portfolio_weight"):
+        export_passports_for_fpe(
+            passports_dir=pp_dir2,
+            output_dir=tmp_path / "out2",
+            verify_weights=False,
+            fail_on_invalid=True,
+        )
+
+
+def test_c110_load_fpe_release_rejects_non_list_allocations_and_approved_presets(tmp_path: Path) -> None:
+    """C110: load_fpe_release_as_profile must reject non-list allocations and non-list approved_presets."""
+    from strategy_evaluation.gates.portfolio_runner import load_fpe_release_as_profile
+
+    rel = tmp_path / "release.json"
+    for bad_allocs in ("bad", 123, {"s1": 0.5}):
+        rel.write_text(json.dumps({"decision_level": "STRATEGY_BUDGET", "allocations": bad_allocs}), encoding="utf-8")
+        with pytest.raises(ValueError, match="allocations"):
+            load_fpe_release_as_profile(rel, passports_dir=tmp_path)
+
+    # Non-list approved_presets in referenced passport
+    rel.write_text(
+        json.dumps(
+            {
+                "decision_level": "STRATEGY_BUDGET",
+                "allocations": [{"strategy_id": "s1", "allocation": 0.5, "selected": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "s1_passport.json").write_text(
+        json.dumps({"approved_presets": "preset_a"}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="approved_presets"):
+        load_fpe_release_as_profile(rel, passports_dir=tmp_path)
+
+
+def test_c111_verify_strategy_passport_handles_unhashable_approved_presets(tmp_path: Path) -> None:
+    """C111: verify_strategy_passport must return valid=False (not TypeError) on unhashable approved_presets entries."""
+    from strategy_evaluation.passport.schema import verify_strategy_passport
+
+    p = tmp_path / "evil_passport.json"
+    p.write_text(
+        json.dumps({"schema_version": "strategy_passport/1.0", "verdict": "PASS", "approved_presets": [{"a": 1}]}),
+        encoding="utf-8",
+    )
+    res = verify_strategy_passport(p, verify_weights=True)
+    assert not res.valid
+    assert any("approved_presets" in e for e in res.errors)
+
+
+def test_c112_data_modules_import_without_circular_dependency() -> None:
+    """C112: strategy_evaluation.data.qdata_lake and _qdata_snapshot must import cleanly in isolation."""
+    import os
+    import subprocess
+    import sys
+
+    src_root = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    for mod in (
+        "strategy_evaluation.data",
+        "strategy_evaluation.data._qdata_snapshot",
+        "strategy_evaluation.data.qdata_lake",
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", f"import {mod}"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Circular/import error for {mod}: {proc.stderr}"
+
+
+def test_c113_verify_portfolio_passport_rejects_duplicate_sleeves(tmp_path: Path) -> None:
+    """C113: verify_portfolio_passport must fail closed on duplicate (strategy_id, preset) sleeves."""
+    from datetime import datetime, timedelta, timezone
+
+    from strategy_evaluation.passport.schema import (
+        compute_passport_sha256,
+        verify_portfolio_passport,
+    )
+
+    now = datetime.now(timezone.utc)
+    pp = {
+        "schema_version": "portfolio_passport/1.0",
+        "verdict": "PASS",
+        "portfolio_id": "c113_dup_sleeves",
+        "sleeves": [
+            {"strategy_id": "s1", "preset": "p1", "weight": 0.4},
+            {"strategy_id": "s1", "preset": "p1", "weight": 0.4},
+        ],
+        "netting_policy": "weighted_sum",
+        "overlay_caps": {"max_single_stock_weight": 0.06, "max_industry_weight": 0.20},
+        "issued_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=30)).isoformat(),
+    }
+    pp["passport_sha256"] = compute_passport_sha256(pp)
+    p = tmp_path / "port_dup.json"
+    p.write_text(json.dumps(pp, allow_nan=False), encoding="utf-8")
+    res = verify_portfolio_passport(p)
+    assert not res.valid
+    assert any("duplicate sleeve" in e for e in res.errors)
+
+
+def test_c114_cli_rejects_inverted_start_end_date_range(tmp_path: Path) -> None:
+    """C114: CLI market-data loader must fail fast when --start-date > --end-date."""
+    import argparse
+
+    from strategy_evaluation.cli import _load_market_data_from_args
+
+    mp = tmp_path / "md.parquet"
+    pd.DataFrame(
+        {"date": pd.bdate_range("2024-01-02", periods=3), "symbol": ["000001.SZ"] * 3, "close": [10.0] * 3}
+    ).to_parquet(mp, index=False)
+    args = argparse.Namespace(
+        market_data=str(mp),
+        start_date="2024-12-31",
+        end_date="2024-01-01",
+        qdata_root=None,
+    )
+    with pytest.raises(ValueError, match="start-date"):
+        _load_market_data_from_args(args)

@@ -301,6 +301,8 @@ def verify_strategy_passport(
     if verify_weights and isinstance(approved_presets, list):
         has_prior_errs = len(errs) > 0
         for preset in approved_presets:
+            if not isinstance(preset, str) or not preset.strip():
+                continue
             info = preset_results.get(preset) or {}
             if not isinstance(info, dict):
                 continue
@@ -400,14 +402,23 @@ def verify_portfolio_passport(
         errs.append("portfolio passport has empty or non-list sleeves")
     else:
         tot_sl_w = 0.0
+        seen_sleeves: set[tuple[str, str]] = set()
         for idx_s, sl in enumerate(raw_sleeves):
             if not isinstance(sl, dict):
                 errs.append(f"PASSPORT_INCONSISTENT: sleeve[{idx_s}] must be an object")
                 continue
-            if not str(sl.get("strategy_id") or "").strip():
+            sl_sid = str(sl.get("strategy_id") or "").strip()
+            sl_preset = str(sl.get("preset") or "").strip()
+            if not sl_sid:
                 errs.append(f"PASSPORT_INCONSISTENT: sleeve[{idx_s}] missing strategy_id")
-            if not str(sl.get("preset") or "").strip():
+            if not sl_preset:
                 errs.append(f"PASSPORT_INCONSISTENT: sleeve[{idx_s}] missing preset")
+            if sl_sid and sl_preset:
+                if (sl_sid, sl_preset) in seen_sleeves:
+                    errs.append(
+                        f"PASSPORT_INCONSISTENT: duplicate sleeve ({sl_sid!r}, {sl_preset!r})"
+                    )
+                seen_sleeves.add((sl_sid, sl_preset))
             w_val = sl.get("weight")
             if not is_finite_number(w_val) or float(w_val) <= 0.0:
                 errs.append(f"PASSPORT_INCONSISTENT: sleeve[{idx_s}] invalid weight={w_val!r}")

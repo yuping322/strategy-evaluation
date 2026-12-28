@@ -42,6 +42,15 @@ def _read_frame(path: str) -> pd.DataFrame:
 
 
 def _load_market_data_from_args(args: argparse.Namespace) -> pd.DataFrame:
+    start_d = getattr(args, "start_date", None)
+    end_d = getattr(args, "end_date", None)
+    if start_d and end_d:
+        ts_start = normalize_scalar_timestamp(start_d)
+        ts_end = normalize_scalar_timestamp(end_d)
+        if ts_start > ts_end:
+            raise ValueError(
+                f"Invalid date range: --start-date ({start_d}) must be <= --end-date ({end_d})"
+            )
     if getattr(args, "market_data", None):
         df = _read_frame(args.market_data)
         start_d = getattr(args, "start_date", None)

@@ -60,9 +60,18 @@ def load_fpe_release_as_profile(
             f"Unsupported FPE decision_level={raw.get('decision_level')!r}; "
             "offline sleeve audit currently supports STRATEGY_BUDGET releases"
         )
+    raw_allocs = raw.get("allocations")
+    if raw_allocs is None:
+        alloc_rows: list[Any] = []
+    elif isinstance(raw_allocs, list):
+        alloc_rows = raw_allocs
+    else:
+        raise ValueError(
+            f"FPE release 'allocations' must be a list, got {type(raw_allocs).__name__}"
+        )
     p_dir = Path(passports_dir)
     sleeves: list[dict[str, Any]] = []
-    for row in raw.get("allocations") or []:
+    for row in alloc_rows:
         if not isinstance(row, dict) or not row.get("selected", True):
             continue
         raw_alloc = row.get("allocation", 0.0)
@@ -91,8 +100,16 @@ def load_fpe_release_as_profile(
                     raise ValueError(
                         f"Passport JSON root for {sid!r} must be an object, got {type(pp_raw).__name__}"
                     )
-                approved = pp_raw.get("approved_presets") or []
-                preset = str(approved[0]) if approved else ""
+                raw_approved = pp_raw.get("approved_presets")
+                if raw_approved is None:
+                    approved: list[Any] = []
+                elif isinstance(raw_approved, list):
+                    approved = raw_approved
+                else:
+                    raise ValueError(
+                        f"Passport approved_presets for {sid!r} must be a list, got {type(raw_approved).__name__}"
+                    )
+                preset = str(approved[0]) if approved and isinstance(approved[0], str) else ""
             else:
                 preset = ""
         sleeves.append({"strategy_id": sid, "preset": preset, "weight": alloc})

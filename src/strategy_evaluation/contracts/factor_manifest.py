@@ -58,8 +58,10 @@ class ManifestValidationResult:
 
 
 def _opt_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
+    if val is None:
         return None
+    if isinstance(val, bool):
+        raise ValueError(f"Manifest numeric field must not be bool, got {val!r}")
     f = float(val)
     if not math.isfinite(f):
         raise ValueError(f"Manifest numeric field must be finite, got {val!r}")
@@ -67,8 +69,12 @@ def _opt_float(val: Any) -> float | None:
 
 
 def _opt_int(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
+    if val is None:
         return None
+    if isinstance(val, bool):
+        raise ValueError(f"Manifest integer field must not be bool, got {val!r}")
+    if isinstance(val, float) and (not math.isfinite(val) or int(val) != val):
+        raise ValueError(f"Manifest integer field must be an exact integer, got {val!r}")
     return int(val)
 
 

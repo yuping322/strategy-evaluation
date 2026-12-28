@@ -244,17 +244,20 @@ def _check_future_suffix_perturbation(
 
     Defeats as_of sniffers, length-branching cheats, and hidden future-dependent calculations.
     """
-    if len(active_dates) < 4:
+    if not active_dates:
         return True, []
 
-    probe_cutoffs = sorted(
-        {
-            pd.Timestamp(active_dates[max(1, int(len(active_dates) * 0.20))]),
-            pd.Timestamp(active_dates[len(active_dates) // 2]),
-            pd.Timestamp(active_dates[int(len(active_dates) * 0.85)]),
-            pd.Timestamp(active_dates[-2]),
-        }
-    )
+    if len(active_dates) < 4:
+        probe_cutoffs = sorted({pd.Timestamp(d) for d in active_dates})
+    else:
+        probe_cutoffs = sorted(
+            {
+                pd.Timestamp(active_dates[max(1, int(len(active_dates) * 0.20))]),
+                pd.Timestamp(active_dates[len(active_dates) // 2]),
+                pd.Timestamp(active_dates[int(len(active_dates) * 0.85)]),
+                pd.Timestamp(active_dates[-2]),
+            }
+        )
     num_cols = [
         c
         for c in md.columns
@@ -432,14 +435,26 @@ def _run_5cutoff_causality(
     if full_weights.empty:
         return False, ["causality check received empty full_weights"]
 
-    # Place cutoffs strictly AFTER first active signal date AND extending into the tail (95% + penultimate date)
-    # so tail-lookahead cheaters cannot hide past an 85% ceiling.
+    md = market_data.copy()
+    md["date"] = normalize_date_series(md["date"])
+    md_max_date = md["date"].max() if not md.empty else None
+
+    # Place cutoffs across active signal dates AND extending into the tail (95% + penultimate date)
+    # so single-date or tail-lookahead cheaters cannot hide past an 85% ceiling.
     active_dates = sorted(normalize_date_series(full_weights["date"]).unique())
     if len(active_dates) < 2:
-        return True, []
-    if len(active_dates) < 10:
+        if (
+            len(active_dates) == 1
+            and md_max_date is not None
+            and pd.Timestamp(active_dates[0]) < md_max_date
+        ):
+            cutoffs = [pd.Timestamp(active_dates[0])]
+        else:
+            cutoffs = []
+    elif len(active_dates) < 10:
         n_cut = min(5, len(active_dates) - 1)
         cutoff_indices = list(np.linspace(0, len(active_dates) - 2, n_cut, dtype=int))
+        cutoffs = sorted({pd.Timestamp(active_dates[i]) for i in cutoff_indices})
     else:
         base_idx = list(
             np.linspace(
@@ -451,10 +466,7 @@ def _run_5cutoff_causality(
         )
         tail_idx = [int(len(active_dates) * 0.95), len(active_dates) - 2]
         cutoff_indices = base_idx + tail_idx
-    cutoffs = sorted({pd.Timestamp(active_dates[i]) for i in cutoff_indices})
-
-    md = market_data.copy()
-    md["date"] = normalize_date_series(md["date"])
+        cutoffs = sorted({pd.Timestamp(active_dates[i]) for i in cutoff_indices})
 
     # 1) 7-cutoff prefix truncation probe (primary causality redline)
     for cutoff in cutoffs:

@@ -6,6 +6,7 @@ import ast
 import hashlib
 import inspect
 import json
+import math
 import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +15,20 @@ from typing import Any
 import yaml
 
 from strategy_evaluation._normalize import is_finite_number
+
+
+def _contains_non_finite(obj: Any) -> bool:
+    import numbers
+
+    if isinstance(obj, bool):
+        return False
+    if isinstance(obj, numbers.Real):
+        return not math.isfinite(float(obj))
+    if isinstance(obj, dict):
+        return any(_contains_non_finite(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_non_finite(v) for v in obj)
+    return False
 
 ALLOWED_TRACKS = ("low_freq", "mid_freq", "event_pulse")
 ALLOWED_EXECUTION_TIMINGS = (
@@ -84,6 +99,8 @@ class PresetSpec:
             errs.append(
                 f"preset[{self.name}] periodic strategy requires tranche_divisor >= 1"
             )
+        if _contains_non_finite(self.params):
+            errs.append(f"preset[{self.name}] params contain non-finite numeric values")
         return errs
 
 
@@ -315,12 +332,14 @@ def _safe_weight(val: Any, default: float) -> float:
 
 
 def _safe_int_opt(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
+    if val is None:
         return None
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return None
+    if not is_finite_number(val):
+        return 0
+    fval = float(val)
+    if int(fval) != fval:
+        return 0
+    return int(fval)
 
 
 def _parse_presets(data: dict[str, Any], *, is_saa_nested: bool = False) -> tuple[PresetSpec, ...]:
@@ -415,13 +434,11 @@ def load_strategy_card(card_source: str | Path | dict[str, Any]) -> StrategyCard
         raw_hd = sig_def.get("hold_days", params_blk.get("hold_days", 1))
     if raw_hd is None:
         hold_days = 1
-    elif isinstance(raw_hd, bool):
+    elif not is_finite_number(raw_hd):
         hold_days = 0
     else:
-        try:
-            hold_days = int(raw_hd)
-        except (TypeError, ValueError):
-            hold_days = 0
+        f_hd = float(raw_hd)
+        hold_days = int(f_hd) if int(f_hd) == f_hd else 0
 
     # Rebalance type
     rebalance_type = raw.get("rebalance_type")
