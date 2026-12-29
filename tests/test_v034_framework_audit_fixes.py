@@ -105,7 +105,8 @@ def test_manifest_supports_conditional_regime_and_rejects_nan_float() -> None:
                     "target_regimes": ["LOW_VOL"],
                 }
             },
-        }
+        },
+        require_sha256=False,
     )
     card = _make_card(
         signal_origin="factor",

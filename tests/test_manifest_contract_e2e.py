@@ -80,7 +80,8 @@ def test_entry_overlay_and_regime_scoped_routes() -> None:
     )
     assert ok_card.validate() == []
     res = validate_card_against_manifest(ok_card, manifest)
-    assert res.passed, res.reasons
+    assert not res.passed
+    assert any("REGIME_SCOPED" in reason for reason in res.reasons)
 
     bad_ovl_primary = _make_card((FactorDependency("f_ovl", "primary"),))
     res_bad = validate_card_against_manifest(bad_ovl_primary, manifest)

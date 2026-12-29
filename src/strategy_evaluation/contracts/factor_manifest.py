@@ -78,7 +78,9 @@ def _opt_int(val: Any) -> int | None:
     return int(val)
 
 
-def load_factor_manifest(source: str | Path | dict[str, Any]) -> FactorManifest:
+def load_factor_manifest(
+    source: str | Path | dict[str, Any], *, require_sha256: bool | None = None
+) -> FactorManifest:
     if isinstance(source, (str, Path)):
         raw = loads_strict_json(Path(source).read_text(encoding="utf-8"))
     elif isinstance(source, dict):
@@ -132,6 +134,16 @@ def load_factor_manifest(source: str | Path | dict[str, Any]) -> FactorManifest:
                 f"Manifest factor entry {fid!r} has non-bool gate6_pass={raw_g6!r}"
             )
 
+        if "eval_window_days" in info:
+            days = info["eval_window_days"]
+            if isinstance(days, bool):
+                raise ValueError("eval_window_days must not be bool")
+            if type(days) is not int or days < 1:
+                raise ValueError(f"Factor {fid!r} requires positive exact integer eval_window_days")
+        if info["route"] == "REGIME_SCOPED" or "valid_regime" in info:
+            label = info.get("valid_regime")
+            if not isinstance(label, str) or not label.strip():
+                raise ValueError(f"Factor {fid!r} requires non-empty valid_regime")
         targets = info.get("target_regimes", [])
         if (
             not isinstance(targets, list)
@@ -153,7 +165,9 @@ def load_factor_manifest(source: str | Path | dict[str, Any]) -> FactorManifest:
             gate7_retention=_opt_float(info.get("gate7_retention")),
         )
 
-    return FactorManifest(
+    if not isinstance(raw.get("factor_evaluation_commit", ""), str):
+        raise ValueError("factor_evaluation_commit must be a string")
+    manifest = FactorManifest(
         schema_version=schema_version,
         factor_compute_commit=str(raw.get("factor_compute_commit", "")),
         factor_evaluation_commit=str(raw.get("factor_evaluation_commit", "")),
@@ -163,6 +177,13 @@ def load_factor_manifest(source: str | Path | dict[str, Any]) -> FactorManifest:
         eval_universe=str(raw.get("eval_universe", "")),
         source_repo=str(raw.get("source_repo", "")),
     )
+    if require_sha256 is not None and not isinstance(require_sha256, bool):
+        raise TypeError("require_sha256 must be a bool or None")
+    if require_sha256 is None:
+        require_sha256 = schema_version == "factor_manifest/1.1"
+    if require_sha256 and not declared_sha:
+        raise ValueError("Manifest missing required manifest_sha256 digest")
+    return manifest
 
 
 def validate_card_against_manifest(
@@ -186,12 +207,19 @@ def validate_card_against_manifest(
         )
 
     reasons: list[str] = []
+    if not card.factor_deps:
+        reasons.append("signal_origin='factor' requires non-empty factor_deps")
+    if not manifest.factor_evaluation_commit.strip():
+        reasons.append("Factor strategy requires a non-empty factor_evaluation_commit")
     for dep in card.factor_deps:
         entry = manifest.factors.get(dep.factor_id)
         if entry is None:
             reasons.append(
                 f"factor_id={dep.factor_id!r} not found in admitted_factors_manifest.json"
             )
+            continue
+        if entry.route == "REGIME_SCOPED" and dep.usage == "primary":
+            reasons.append(f"factor_id={dep.factor_id!r} REGIME_SCOPED is historical only")
             continue
         if entry.route == "CONDITIONAL_REGIME" and not entry.target_regimes:
             reasons.append(f"factor_id={dep.factor_id!r} has no target_regimes")
@@ -214,12 +242,12 @@ def validate_card_against_manifest(
                 )
             continue
 
-        # MAIN_POOL and REGIME_SCOPED require Gate 6 pass for primary usage (or MAIN_POOL in general).
+        # MAIN_POOL and any primary factor require Gate 6.
         if (entry.route == "MAIN_POOL" or dep.usage == "primary") and not entry.gate6_pass:
             reasons.append(f"factor_id={dep.factor_id!r} did not pass factor-evaluation Gate 6")
 
     return ManifestValidationResult(
         passed=len(reasons) == 0,
         reasons=tuple(reasons),
-        manifest_commit=manifest.factor_evaluation_commit or manifest.factor_compute_commit,
+        manifest_commit=manifest.factor_evaluation_commit.strip() or None,
     )
