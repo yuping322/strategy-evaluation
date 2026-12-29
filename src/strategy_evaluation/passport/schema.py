@@ -175,6 +175,7 @@ def verify_strategy_passport(
     *,
     verify_weights: bool = True,
     now: datetime | None = None,
+    expected_logic_sha256: str | None = None,
 ) -> PassportVerificationResult:
     p = Path(passport_path)
     try:
@@ -203,6 +204,13 @@ def verify_strategy_passport(
         req_val = raw.get(req_field)
         if not isinstance(req_val, str) or not req_val.strip():
             errs.append(f"PASSPORT_MISSING_FIELD: missing or blank required field {req_field!r}")
+    if expected_logic_sha256 is not None:
+        actual_logic_sha = str(raw.get("logic_sha256") or "")
+        if actual_logic_sha != expected_logic_sha256:
+            errs.append(
+                f"PASSPORT_LOGIC_MISMATCH: logic_sha256 mismatch "
+                f"(passport={actual_logic_sha[:12]}, expected={expected_logic_sha256[:12]})"
+            )
 
     declared_sha = str(raw.get("passport_sha256") or "")
     if not declared_sha:
@@ -230,6 +238,8 @@ def verify_strategy_passport(
     approved_presets = raw.get("approved_presets")
     if not isinstance(approved_presets, list) or not approved_presets:
         errs.append("passport has no approved_presets")
+    elif len(approved_presets) > 3:
+        errs.append(f"PASSPORT_INCONSISTENT: approved_presets exceeds MAX_PRESETS=3 ({len(approved_presets)})")
 
     ref_now = now or datetime.now(timezone.utc)
     if ref_now.tzinfo is None:
@@ -297,6 +307,29 @@ def verify_strategy_passport(
                 errs.append(
                     f"PASSPORT_INCONSISTENT: preset_results[{preset!r}].preset={declared_preset_name!r} mismatch"
                 )
+            p_reasons = info.get("reasons")
+            if p_reasons is not None and (not isinstance(p_reasons, list) or len(p_reasons) > 0):
+                errs.append(
+                    f"PASSPORT_INCONSISTENT: approved preset {preset!r} contains non-empty or non-list reasons"
+                )
+            for m_key in (
+                "fill_ratio_50w",
+                "fill_ratio_100w",
+                "excess_cagr_2x",
+                "ann_turnover_1way",
+                "nw_alpha_ann",
+                "nw_tstat",
+                "pbo_cscv",
+                "dsr",
+                "max_corr",
+                "delta_sharpe_full",
+                "delta_mdd_full",
+                "delta_sharpe_fpe",
+            ):
+                if m_key in info and not is_finite_number(info[m_key]):
+                    errs.append(
+                        f"PASSPORT_INCONSISTENT: approved preset {preset!r} has non-finite {m_key}={info[m_key]!r}"
+                    )
 
     if verify_weights and isinstance(approved_presets, list):
         has_prior_errs = len(errs) > 0
@@ -420,7 +453,7 @@ def verify_portfolio_passport(
                     )
                 seen_sleeves.add((sl_sid, sl_preset))
             w_val = sl.get("weight")
-            if not is_finite_number(w_val) or float(w_val) <= 0.0:
+            if w_val is None or not is_finite_number(w_val) or float(w_val) <= 0.0:
                 errs.append(f"PASSPORT_INCONSISTENT: sleeve[{idx_s}] invalid weight={w_val!r}")
             else:
                 tot_sl_w += float(w_val)

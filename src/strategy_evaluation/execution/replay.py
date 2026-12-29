@@ -177,6 +177,18 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
         return m.eq(True).fillna(False).astype(bool)
 
     susp_mat = _bool_mat("is_suspended")
+    if susp_mat is None:
+        vol_col = "volume" if "volume" in md.columns else ("vol" if "vol" in md.columns else None)
+        if vol_col is not None:
+            vol_num = pd.to_numeric(md[vol_col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+            vol_piv = (
+                pd.DataFrame({"date": md["date"], "symbol": md["symbol"], "_vol": vol_num})
+                .pivot(index="date", columns="symbol", values="_vol")
+                .reindex_like(close_mat)
+            )
+            zero_vol = vol_piv.notna() & (vol_piv <= 0.0)
+            if bool(zero_vol.to_numpy().any()):
+                susp_mat = zero_vol.astype(bool)
     # Missing/absent bars (suspended & omitted from daily table, pre-IPO, or delisted) are UNTRADABLE:
     # prevent ghost trading at stale ffill() prices by merging (~present_mat) into susp_mat.
     has_missing_bars = bool((~present_mat).to_numpy().any())
@@ -426,13 +438,15 @@ def _apply_a_share_execution_locks(
         cur = np.where(buy_blocked | sell_locked, prev, tgt)
         gross = float(cur.sum())
         if gross > 1.0 + 1e-9:
-            immovable = sell_locked | ((cur > 1e-12) & (susp[t] | ldn[t]))
-            locked_sum = float(cur[immovable].sum())
-            free_mask = ~immovable
-            free_sum = float(cur[free_mask].sum())
-            if locked_sum <= 1.0 + 1e-9 and free_sum > 1e-12:
+            # Immovable floor: cannot sell below prev on suspended or limit-down stocks,
+            # while any new buy above prev (including buys at limit-down) can be scaled down.
+            immovable_floor = np.where(susp[t] | ldn[t], np.minimum(cur, prev), 0.0)
+            locked_sum = float(immovable_floor.sum())
+            reducible = np.maximum(0.0, cur - immovable_floor)
+            reducible_sum = float(reducible.sum())
+            if locked_sum <= 1.0 + 1e-9 and reducible_sum > 1e-12:
                 budget_free = max(0.0, 1.0 - locked_sum)
-                cur[free_mask] = cur[free_mask] * (budget_free / free_sum)
+                cur = immovable_floor + reducible * (budget_free / reducible_sum)
             else:
                 cur = cur / gross
         actual[t] = cur

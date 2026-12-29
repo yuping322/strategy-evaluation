@@ -255,6 +255,7 @@ def _check_future_suffix_perturbation(
     else:
         probe_cutoffs = sorted(
             {
+                pd.Timestamp(active_dates[max(0, int(len(active_dates) * 0.05))]),
                 pd.Timestamp(active_dates[max(1, int(len(active_dates) * 0.20))]),
                 pd.Timestamp(active_dates[len(active_dates) // 2]),
                 pd.Timestamp(active_dates[int(len(active_dates) * 0.85)]),
@@ -371,7 +372,11 @@ def _check_stateless_date_shift(
     if md.empty or "date" not in md.columns:
         return True, []
     shifted_md = md.copy()
-    shifted_md["date"] = shifted_md["date"] + pd.Timedelta(days=3650)
+    shift_delta = pd.Timedelta(days=3650)
+    shifted_md["date"] = shifted_md["date"] + shift_delta
+    for dt_col in shifted_md.columns:
+        if dt_col != "date" and pd.api.types.is_datetime64_any_dtype(shifted_md[dt_col]):
+            shifted_md[dt_col] = shifted_md[dt_col] + shift_delta
     min_sh = shifted_md["date"].min()
     max_sh = shifted_md["date"].max()
 
@@ -459,6 +464,7 @@ def _run_5cutoff_causality(
         cutoff_indices = list(np.linspace(0, len(active_dates) - 2, n_cut, dtype=int))
         cutoffs = sorted({pd.Timestamp(active_dates[i]) for i in cutoff_indices})
     else:
+        early_idx = [max(0, int(len(active_dates) * 0.05)), max(1, int(len(active_dates) * 0.12))]
         base_idx = list(
             np.linspace(
                 max(1, int(len(active_dates) * 0.20)),
@@ -468,7 +474,7 @@ def _run_5cutoff_causality(
             )
         )
         tail_idx = [int(len(active_dates) * 0.95), len(active_dates) - 2]
-        cutoff_indices = base_idx + tail_idx
+        cutoff_indices = early_idx + base_idx + tail_idx
         cutoffs = sorted({pd.Timestamp(active_dates[i]) for i in cutoff_indices})
 
     # 1) 7-cutoff prefix truncation probe (primary causality redline)
@@ -623,6 +629,22 @@ def run_gate1(
             else:
                 causality_ok, c_errs = _run_5cutoff_causality(builder, market_data, card, preset, norm_w)
                 reasons.extend(c_errs)
+                if causality_ok and determinism_ok:
+                    # Verify cross-call state isolation: full run after truncated/perturbed/shifted probes
+                    # must still match the original weights identically.
+                    ctx_post = StrategyContext(
+                        market_data=market_data.copy(),
+                        as_of=None,
+                        preset_params=dict(preset.params),
+                        card=card,
+                        seed=0,
+                    )
+                    w_post, err_post = validate_target_weights_frame(builder(ctx_post))
+                    if err_post or compute_weights_sha256(w_post) != compute_weights_sha256(norm_w):
+                        determinism_ok = False
+                        reasons.append(
+                            "STATEFUL_CROSS_CALL_POLLUTION: builder output changed after running causality probes"
+                        )
 
     return Gate1Result(
         passed=len(reasons) == 0,

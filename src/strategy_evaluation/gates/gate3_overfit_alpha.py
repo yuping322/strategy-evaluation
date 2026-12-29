@@ -384,6 +384,10 @@ def run_gate3(
         **{f"crisis_mdd.{k}": v for k, v in crisis_mdds.items()},
     }
     bad_g3 = [k for k, v in _g3_metrics.items() if not is_finite_number(v)]
+    if np.isinf(replay.excess_returns_1x.to_numpy(dtype=float, na_value=np.nan)).any():
+        bad_g3.append("excess_returns_1x")
+    if np.isinf(replay.daily_returns_1x.to_numpy(dtype=float, na_value=np.nan)).any():
+        bad_g3.append("daily_returns_1x")
     if bad_g3:
         reasons.append(f"NON_FINITE_GATE3_METRIC: non-finite values in {bad_g3}")
 

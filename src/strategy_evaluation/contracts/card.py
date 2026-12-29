@@ -224,7 +224,7 @@ class StrategyCard:
             "implementation_form": self.implementation_form,
             "max_gross_capacity_cny": (
                 round(float(self.max_gross_capacity_cny), 2)
-                if is_finite_number(self.max_gross_capacity_cny)
+                if self.max_gross_capacity_cny is not None and is_finite_number(self.max_gross_capacity_cny)
                 else None
             ),
             "style_groups": sorted(self.style_groups),

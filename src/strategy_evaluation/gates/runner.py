@@ -211,7 +211,7 @@ def evaluate_strategy(
             implementation_form=card.implementation_form,
             max_gross_capacity_cny=(
                 float(card.max_gross_capacity_cny)
-                if is_finite_number(card.max_gross_capacity_cny)
+                if card.max_gross_capacity_cny is not None and is_finite_number(card.max_gross_capacity_cny)
                 else None
             ),
             style_groups=card.style_groups,

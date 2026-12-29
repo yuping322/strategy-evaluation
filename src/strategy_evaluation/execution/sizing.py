@@ -201,7 +201,7 @@ def size_target_portfolio(
             rejections[sym] = "UNTRADABLE"
             continue
         raw_px = prices.get(sym)
-        px = float(raw_px) if is_finite_number(raw_px) else float("nan")
+        px = float(raw_px) if raw_px is not None and is_finite_number(raw_px) else float("nan")
         notional = deployable_cash * w
         qty, reason = round_buy_shares(sym, notional, px)
         if reason is not None:

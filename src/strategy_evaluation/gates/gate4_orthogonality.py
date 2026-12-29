@@ -36,18 +36,21 @@ def _multivariate_span_corr(cand: pd.Series, live_df: pd.DataFrame) -> float:
     spanned by the existing live portfolio.
     """
     # Filter out degenerate/sparse engine columns so one newer or all-NaN sleeve never disables spanning checks
-    active_cols = [
-        c
-        for c in live_df.columns
-        if live_df[c].notna().sum() >= 30 and float(live_df[c].dropna().std(ddof=1)) > 1e-12
-    ]
+    active_cols = sorted(
+        (
+            c
+            for c in live_df.columns
+            if live_df[c].notna().sum() >= 30 and float(live_df[c].dropna().std(ddof=1)) > 1e-12
+        ),
+        key=str,
+    )
     if len(active_cols) < 2:
         return 0.0
     sub = pd.concat([cand.rename("__y__"), live_df[active_cols]], axis=1).dropna()
     while len(active_cols) >= 2 and len(sub) < max(30, 5 * len(active_cols)):
-        # Drop the column with fewest overlapping non-NaN rows with cand
+        # Drop the column with fewest overlapping non-NaN rows with cand (deterministic tie-break)
         counts = {c: int((cand.notna() & live_df[c].notna()).sum()) for c in active_cols}
-        worst_c = min(active_cols, key=lambda c: counts[c])
+        worst_c = min(active_cols, key=lambda c: (counts[c], str(c)))
         active_cols = [c for c in active_cols if c != worst_c]
         if len(active_cols) < 2:
             return 0.0
