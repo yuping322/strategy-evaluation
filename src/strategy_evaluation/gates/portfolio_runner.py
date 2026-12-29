@@ -70,11 +70,6 @@ def load_fpe_release_as_profile(
             f"FPE release 'allocations' must be a list, got {type(raw_allocs).__name__}"
         )
     p_dir = Path(passports_dir)
-    raw_allocs = raw.get("allocations")
-    if raw_allocs is not None and not isinstance(raw_allocs, list):
-        raise ValueError(
-            f"FPE release 'allocations' must be a list, got {type(raw_allocs).__name__}"
-        )
     sleeves: list[dict[str, Any]] = []
     for row in alloc_rows:
         if not isinstance(row, dict):
