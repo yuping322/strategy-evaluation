@@ -97,4 +97,8 @@ def test_primary_requires_evaluation_commit_and_live_route():
         raw["factor_evaluation_commit"] = commit
         raw["factors"]["f"].update(route=route, valid_regime="bear_2024")
         raw["manifest_sha256"] = compute_manifest_sha256(raw)
+        if not commit.strip():
+            with pytest.raises(ValueError, match="factor_evaluation_commit"):
+                load_factor_manifest(raw)
+            continue
         assert validate_card_against_manifest(card, load_factor_manifest(raw)).passed is expected

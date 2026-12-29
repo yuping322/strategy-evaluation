@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +79,25 @@ def _opt_int(val: Any) -> int | None:
     if isinstance(val, float) and (not math.isfinite(val) or int(val) != val):
         raise ValueError(f"Manifest integer field must be an exact integer, got {val!r}")
     return int(val)
+
+
+def _manifest_origin_errors(raw: Mapping[str, Any]) -> list[str]:
+    """Check provenance independently of content integrity, including legacy short SHAs."""
+    errors: list[str] = []
+    for key in ("factor_compute_commit", "factor_evaluation_commit"):
+        value = raw.get(key)
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", value) or not value.strip("0"):
+            errors.append(f"{key} must be a nonzero Git commit (7-40 hexadecimal characters)")
+    stamp = raw.get("generated_at")
+    try:
+        if not isinstance(stamp, str) or "T" not in stamp:
+            raise ValueError
+        parsed = datetime.fromisoformat(stamp.removesuffix("Z") + ("+00:00" if stamp.endswith("Z") else ""))
+        if parsed.utcoffset() is None:
+            raise ValueError
+    except ValueError:
+        errors.append("generated_at must be an ISO 8601 timestamp with a UTC offset")
+    return errors
 
 
 def load_factor_manifest(
@@ -183,6 +205,8 @@ def load_factor_manifest(
         require_sha256 = schema_version == "factor_manifest/1.1"
     if require_sha256 and not declared_sha:
         raise ValueError("Manifest missing required manifest_sha256 digest")
+    if origin_errors := _manifest_origin_errors(raw):
+        raise ValueError("Invalid manifest provenance: " + ", ".join(origin_errors))
     return manifest
 
 

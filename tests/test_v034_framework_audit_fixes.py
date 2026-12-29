@@ -92,8 +92,8 @@ def test_manifest_supports_conditional_regime_and_rejects_nan_float() -> None:
     mf = load_factor_manifest(
         {
             "schema_version": "factor_manifest/1.1",
-            "factor_compute_commit": "abc",
-            "factor_evaluation_commit": "def",
+            "factor_compute_commit": "abc1111",
+            "factor_evaluation_commit": "def1111",
             "generated_at": "2026-12-22T00:00:00Z",
             "factors": {
                 "f_cond": {
