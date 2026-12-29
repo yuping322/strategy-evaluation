@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 
 from strategy_evaluation.cli import main as cli_main
@@ -33,12 +35,18 @@ def test_e2e_golden_pass_and_tamper_detection(
         ledger_path=ledger,
     )
     assert pp.verdict == "PASS"
+    assert pp.history_start == market_data["date"].min().date().isoformat()
+    assert pp.to_dict()["history_start"] == pp.history_start
     assert "compact_10" in pp.approved_presets
     assert pp.trial_count == 2
 
     pp_path = out_dir / f"{golden_card.strategy_id}_passport.json"
     ver = verify_strategy_passport(pp_path, verify_weights=True)
     assert ver.valid
+    invalid = tmp_path / "invalid_history.json"
+    invalid.write_text(json.dumps({**pp.to_dict(), "history_start": "2024-02-31"}))
+    check = verify_strategy_passport(invalid, verify_weights=False)
+    assert any("history_start" in error for error in check.errors)
 
     # Tamper with cached weights parquet -> verification MUST fail
     w_file = out_dir / "weights" / f"{golden_card.strategy_id}__compact_10.parquet"

@@ -459,10 +459,16 @@ def evaluate_strategy(
     else:
         verdict = "PASS"
 
+    # Rebalance cadence may be relative to the first input session. The first
+    # weight can be much later, after the strategy's warmup.
+    history_start = None
+    if verdict == "PASS" and market_data is not None:
+        history_start = normalize_date_series(market_data["date"]).min().date().isoformat()
     passport = StrategyPassport(
         schema_version=STRATEGY_PASSPORT_SCHEMA,
         mode=mode,
         verdict=verdict,
+        history_start=history_start,
         strategy_id=card.strategy_id,
         family_id=card.effective_family_id,
         track=card.track,

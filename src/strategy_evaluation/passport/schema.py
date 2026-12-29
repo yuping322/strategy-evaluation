@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -82,9 +82,12 @@ class StrategyPassport:
     style_groups: tuple[str, ...] = ()
     approved_horizons: tuple[str, ...] = ("5D", "20D")
     passport_sha256: str = ""
+    history_start: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if self.history_start is None:
+            d.pop("history_start")
         d["passport_sha256"] = compute_passport_sha256(d)
         return d
 
@@ -200,6 +203,13 @@ def verify_strategy_passport(
         errs.append(f"passport verdict is {verdict!r} (must be 'PASS' for admission)")
     if raw.get("mode") != "entrypoint":
         errs.append(f"passport mode is {raw.get('mode')!r} (only 'entrypoint' may grant PASS)")
+    if "history_start" in raw:
+        start = raw["history_start"]
+        try:
+            if not isinstance(start, str) or date.fromisoformat(start).isoformat() != start:
+                raise ValueError
+        except ValueError:
+            errs.append("history_start must be a calendar date in YYYY-MM-DD format")
     for req_field in ("strategy_id", "family_id", "track", "logic_sha256"):
         req_val = raw.get(req_field)
         if not isinstance(req_val, str) or not req_val.strip():
