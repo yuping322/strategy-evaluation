@@ -75,3 +75,36 @@ def test_named_flat_benchmark(tmp_path):
         bad.to_parquet(args.benchmark_returns)
         with pytest.raises(ValueError):
             _load_benchmark_from_args(args, "CSI800", market=md)
+
+
+def test_flat_and_reference_parquet_without_thread_pools(tmp_path, monkeypatch):
+    """A restricted worker must not start Arrow's dataset scanner for a single file."""
+    import pyarrow.parquet as pq
+
+    from strategy_evaluation.bundle.reference import _read_table
+    from strategy_evaluation.cli import _read_frame
+
+    frame = pd.DataFrame({
+        "date": pd.to_datetime(["2025-02-06", "2025-02-07"]),
+        "symbol": pd.Series(["000001.SZ", "000001.SZ"], dtype="category"),
+        "close": pd.Series([10.5, None], dtype="Float64"),
+    })
+    frame.attrs["source"] = "synthetic"
+    path = tmp_path / "panel.parquet"
+    frame.to_parquet(path, index=False)
+    expected = pd.read_parquet(path)
+    monkeypatch.setattr(pq, "read_table", lambda *a, **kw: pytest.fail("threaded scanner"))
+    actual = _read_frame(str(path))
+    pd.testing.assert_frame_equal(actual, expected)
+    assert actual.attrs == expected.attrs
+    pd.testing.assert_frame_equal(_read_table(tmp_path, "panel"), expected.set_index("date"))
+
+
+def test_flat_parquet_directory_keeps_partition_columns(tmp_path):
+    from strategy_evaluation.cli import _read_frame
+
+    dataset = tmp_path / "quotes.parquet"
+    pd.DataFrame({"year": [2024, 2025], "close": [5.0, 6.0]}).to_parquet(
+        dataset, partition_cols=["year"], index=False
+    )
+    pd.testing.assert_frame_equal(_read_frame(str(dataset)), pd.read_parquet(dataset))

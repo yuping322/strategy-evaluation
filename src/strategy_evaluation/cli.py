@@ -16,6 +16,7 @@ from strategy_evaluation._normalize import (
     normalize_scalar_timestamp,
     sanitize_json_value,
 )
+from strategy_evaluation._parquet import read_parquet_frame
 from strategy_evaluation.bridge.fpe_export import export_passports_for_fpe
 from strategy_evaluation.bundle.reference import load_reference_bundle
 from strategy_evaluation.contracts.card import load_strategy_card
@@ -38,7 +39,7 @@ from strategy_evaluation.passport.schema import (
 def _read_frame(path: str) -> pd.DataFrame:
     p = Path(path)
     if p.suffix.lower() == ".parquet":
-        return pd.read_parquet(p)
+        return read_parquet_frame(p)
     return pd.read_csv(p)
 
 

@@ -11,6 +11,7 @@ from typing import Any
 import pandas as pd
 
 from strategy_evaluation._normalize import is_finite_number, normalize_date_index
+from strategy_evaluation._parquet import read_parquet_frame
 from strategy_evaluation.contracts._json import loads_strict_json
 
 DEFAULT_BUNDLE_TTL_DAYS = 30
@@ -40,7 +41,7 @@ def _read_table(base_dir: Path, stem: str) -> pd.DataFrame:
     pq = base_dir / f"{stem}.parquet"
     csv = base_dir / f"{stem}.csv"
     if pq.exists():
-        df = pd.read_parquet(pq)
+        df = read_parquet_frame(pq)
     elif csv.exists():
         df = pd.read_csv(csv)
     else:
