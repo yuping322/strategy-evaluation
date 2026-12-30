@@ -8,6 +8,7 @@ import sys
 import warnings
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from strategy_evaluation._normalize import (
@@ -77,10 +78,27 @@ def _load_market_data_from_args(args: argparse.Namespace) -> pd.DataFrame:
 
 
 def _load_benchmark_from_args(
-    args: argparse.Namespace, default_benchmark: str | None = None
+    args: argparse.Namespace, default_benchmark: str | None = None, *, market: pd.DataFrame | None = None
 ) -> tuple[pd.Series | None, str | None]:
     raw_bench = getattr(args, "benchmark", None) or default_benchmark
     bench_code = str(raw_bench).strip() if raw_bench is not None else ""
+    path = getattr(args, "benchmark_returns", None)
+    if path:
+        if market is None or not bench_code or bench_code.upper() in {"EW_FULLA", "EQUAL_WEIGHT"}:
+            raise ValueError("A named benchmark and market are required")
+        df = _read_frame(path)
+        if set(df.columns) != {"date", "benchmark", "net_return"} or df.empty or not df.benchmark.eq(bench_code).fillna(False).all():
+            raise ValueError("Unexpected benchmark identity or columns")
+        dates = pd.DatetimeIndex(normalize_date_series(df.date))
+        sessions = pd.DatetimeIndex(normalize_date_series(market["date" if "date" in market else "trade_date"])).unique().sort_values()
+        if dates.hasnans or not dates.is_unique or not dates.equals(sessions):
+            raise ValueError("Benchmark must cover exactly the ordered market sessions")
+        r = df.net_return
+        if r.dtype.kind not in "iuf" or r.isna().any() or not np.isfinite(r).all() or (r < -1).any():
+            raise ValueError("Invalid benchmark returns")
+        return pd.Series(r.to_numpy(dtype=float), index=dates, name=bench_code), bench_code
+    if getattr(args,"market_data",None) and bench_code.upper() not in {"", "EW_FULLA", "EQUAL_WEIGHT"}:
+        raise ValueError("Flat market data with a named benchmark requires --benchmark-returns")
     if not bench_code or getattr(args, "market_data", None):
         return None, (bench_code or None)
     resolved_qdata = resolve_qdata_root(getattr(args, "qdata_root", None))
@@ -122,6 +140,7 @@ def build_parser() -> argparse.ArgumentParser:
     data_grp.add_argument("--market-data", help="Path to flat PIT market data parquet/csv.")
     p_check.add_argument("--start-date", help="Optional start date (YYYY-MM-DD) for qdata lake.")
     p_check.add_argument("--end-date", help="Optional end date (YYYY-MM-DD) for qdata lake.")
+    p_check.add_argument("--benchmark-returns", help="Frozen date, benchmark, net_return rows matching all sessions.")
     p_check.add_argument("--benchmark", help="Optional benchmark override (e.g. CSI300, CSI500, CSI800, CSI1000, CSI1800).")
     p_check.add_argument("--factor-manifest", help="Path to admitted_factors_manifest.json.")
     p_check.add_argument("--bundle-dir", help="Path to read-only live_reference_bundle directory.")
@@ -143,6 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
     pdata_grp.add_argument("--market-data", help="Path to flat PIT market data parquet/csv.")
     p_port.add_argument("--start-date", help="Optional start date (YYYY-MM-DD) for qdata lake.")
     p_port.add_argument("--end-date", help="Optional end date (YYYY-MM-DD) for qdata lake.")
+    p_port.add_argument("--benchmark-returns", help="Frozen date, benchmark, net_return rows matching all sessions.")
     p_port.add_argument("--benchmark", help="Optional benchmark override (e.g. CSI300, CSI500, CSI800, CSI1000, CSI1800).")
     p_port.add_argument("--bundle-dir", help="Path to read-only live_reference_bundle directory.")
     p_port.add_argument(
@@ -173,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         card = load_strategy_card(args.card)
         md = _load_market_data_from_args(args)
-        bench_ret, bench_name = _load_benchmark_from_args(args, default_benchmark=card.benchmark)
+        bench_ret, bench_name = _load_benchmark_from_args(args, default_benchmark=card.benchmark, market=md)
         mf = load_factor_manifest(args.factor_manifest) if args.factor_manifest else None
         bundle = load_reference_bundle(args.bundle_dir) if args.bundle_dir else None
         if args.entrypoint:
@@ -223,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "portfolio":
         md = _load_market_data_from_args(args)
-        bench_ret, bench_name = _load_benchmark_from_args(args, default_benchmark=None)
+        bench_ret, bench_name = _load_benchmark_from_args(args, default_benchmark=None, market=md)
         bundle = load_reference_bundle(args.bundle_dir) if args.bundle_dir else None
         port_pp = evaluate_portfolio(
             profile_source=args.profile,

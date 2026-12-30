@@ -57,3 +57,21 @@ def test_cli_allows_omitting_qdata_root_and_preserves_market_data_fallback(
     df = _load_market_data_from_args(args_fb)
     assert len(df) == 1
     assert df.loc[0, "symbol"] == "000001.SZ"
+
+
+def test_named_flat_benchmark(tmp_path):
+    from strategy_evaluation.cli import _load_benchmark_from_args
+
+    args = build_parser().parse_args(["check", "--entrypoint", "pkg.mod:fn", "--card", "card.yaml", "--market-data", "m.parquet"])
+    md = pd.DataFrame({"date": ["2025-02-06", "2025-02-07"]})
+    with pytest.raises(ValueError, match="benchmark-returns"):
+        _load_benchmark_from_args(args, "CSI800", market=md)
+    args.benchmark_returns = str(tmp_path / "index.parquet")
+    ref = md.assign(benchmark="CSI800", net_return=[.01, -.03])
+    ref.to_parquet(args.benchmark_returns)
+    r, name = _load_benchmark_from_args(args, "CSI800", market=md)
+    assert name == "CSI800" and r.tolist() == [.01, -.03]
+    for bad in (ref.iloc[:1], ref.assign(benchmark="CSI300"), ref.assign(net_return=True), ref.assign(date=md.date[0]), ref.assign(net_return=float("nan"))):
+        bad.to_parquet(args.benchmark_returns)
+        with pytest.raises(ValueError):
+            _load_benchmark_from_args(args, "CSI800", market=md)

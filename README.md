@@ -34,3 +34,7 @@ strategy-eval check \
 在项目环境执行 `python -m pip install -r requirements-qdata.txt`，安装与 `routine-lake-v2-r1` 一致的固定版本。
 将 `QDATA_ROOT` 指向包含 `snapshots/CURRENT` 和 `canonical/` 的库根目录。可用 `QDATA_SNAPSHOT_ID` 固定具体快照，跨进程复现时请显式指定。发布指针或清单损坏时停止读取。
 同一市场面板的行情、复权和行业信息共用一个快照。财报查询需要 as_of 或 end_date。仅有旧 Parquet 目录时保留原入口。
+
+### 冻结行情的指定基准
+
+用 `--market-data` 和具名指数时，同时传入 `--benchmark-returns benchmark.parquet`。文件按行情交易日逐日排序，列为 date、benchmark、net_return。benchmark 每行必须等于指定名称，例如 CSI800，收益使用小数。缺失、额外或重复日期、非有限值、错版指数均拒绝，避免将等权面板误当指定指数。显式 EW_FullA 仍使用面板等权。
