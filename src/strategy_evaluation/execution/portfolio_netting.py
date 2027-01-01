@@ -10,7 +10,7 @@ import pandas as pd
 from strategy_evaluation._normalize import is_finite_number, normalize_date_series
 from strategy_evaluation.contracts.protocol import normalize_signals_frame
 from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
-from strategy_evaluation.execution.sizing import canonical_industry_bucket, has_known_industries
+from strategy_evaluation.execution.industry import IndustryInput, cap_industries
 
 ALLOWED_OVERLAP_POLICIES = ("weighted_sum", "max_cap")
 
@@ -75,7 +75,7 @@ def _ann_turnover_from_wide(wide: pd.DataFrame) -> float:
 def combine_sleeve_weights(
     sleeves: list[PortfolioSleeveInput],
     overlay: PortfolioOverlay | None = None,
-    industries: dict[str, str] | None = None,
+    industries: IndustryInput = None,
 ) -> NettedPortfolioResult:
     """Combine multiple approved preset weight DataFrames with cross-strategy netting & caps."""
     ov = overlay or PortfolioOverlay()
@@ -166,27 +166,14 @@ def combine_sleeve_weights(
     combined = combined.clip(lower=0.0, upper=ov.max_single_stock_weight)
 
     # Enforce portfolio-level industry cap (including UNKNOWN bucket when real industries exist)
-    ind_groups: dict[str, list[str]] = {}
-    if has_known_industries(industries):
-        assert industries is not None
-        for s in cols:
-            ind = canonical_industry_bucket(industries.get(s))
-            ind_groups.setdefault(ind, []).append(s)
-        if ov.max_industry_weight < 1.0:
-            for syms in ind_groups.values():
-                ind_sum = combined[syms].sum(axis=1)
-                scale = (ov.max_industry_weight / ind_sum.replace(0.0, float("nan"))).clip(upper=1.0).fillna(1.0)
-                combined[syms] = combined[syms].mul(scale, axis=0)
+    combined, peaks = cap_industries(combined, industries, ov.max_industry_weight)
 
     # Enforce strict no-leverage gross exposure <= 1.0 (protects max_cap policy)
     row_sum = combined.sum(axis=1)
     gross_scale = (1.0 / row_sum.replace(0.0, float("nan"))).clip(upper=1.0).fillna(1.0)
     combined = combined.mul(gross_scale, axis=0)
 
-    max_ind_obs = 0.0
-    if ind_groups and not combined.empty:
-        for syms in ind_groups.values():
-            max_ind_obs = max(max_ind_obs, float(combined[syms].sum(axis=1).max()))
+    max_ind_obs = (peaks * gross_scale.to_numpy()).max(initial=0.0)
 
     netted_to = _ann_turnover_from_wide(combined)
     savings = (unnetted_to - netted_to) / unnetted_to if unnetted_to > 1e-12 else 0.0

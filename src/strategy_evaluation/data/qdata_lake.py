@@ -454,15 +454,23 @@ def load_qdata_market_panel(
                 basic = load_qdata_table(qdata_root, bt, end_date=end_date, as_of=as_of, _client=client)
                 if {"symbol", "industry"}.issubset(basic.columns):
                     b_clean = basic.dropna(subset=["industry"])
+                    if b_clean.empty:
+                        continue
                     if "date" in b_clean.columns:
-                        b_clean = b_clean.sort_values(["symbol", "date"])
-                    ind_map = (
-                        b_clean.drop_duplicates(subset=["symbol"], keep="last")
-                        .set_index("symbol")["industry"]
-                    )
-                    if len(ind_map) > 0:
-                        daily["industry"] = daily["symbol"].map(ind_map).fillna("UNKNOWN")
-                        break
+                        versions = b_clean[["date","symbol","industry"]].drop_duplicates()
+                        if versions.duplicated(["date","symbol"]).any():
+                            raise ValueError("Ambiguous dated industry assignment")
+                        daily = pd.merge_asof(
+                            daily.sort_values("date"), versions.sort_values("date"),
+                            on="date", by="symbol", direction="backward",
+                        ).sort_values(["symbol","date"])
+                        daily["industry"] = daily["industry"].fillna("UNKNOWN")
+                    else:
+                        if b_clean.groupby("symbol").industry.nunique().gt(1).any():
+                            raise ValueError("Ambiguous static industry assignment")
+                        static = b_clean.drop_duplicates("symbol").set_index("symbol")["industry"]
+                        daily["industry"] = daily["symbol"].map(static).fillna("UNKNOWN")
+                    break
             except QDataLakeError:
                 continue
 

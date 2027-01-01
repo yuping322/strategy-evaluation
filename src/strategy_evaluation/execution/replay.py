@@ -16,9 +16,9 @@ from strategy_evaluation._normalize import (
 from strategy_evaluation.contracts.card import ALLOWED_EXECUTION_TIMINGS
 from strategy_evaluation.contracts.protocol import normalize_signals_frame
 from strategy_evaluation.data.qdata_lake import canonicalize_a_share_symbol
+from strategy_evaluation.execution.industry import IndustryInput, cap_industries
 from strategy_evaluation.execution.sizing import (
     canonical_industry_bucket,
-    has_known_industries,
     size_target_portfolio,
 )
 
@@ -78,6 +78,16 @@ class PreparedMarketPanel:
     adv_mat: pd.DataFrame | None
     ind_map: dict[str, str]
     ew_benchmark: pd.Series
+    # ind_map remains the latest snapshot for legacy callers only.
+    industry_history: pd.DataFrame | None = None
+
+    def industry_input(self) -> IndustryInput:
+        return self.industry_history if self.industry_history is not None else self.ind_map
+
+    def industries_at(self, date: pd.Timestamp) -> dict[str, str]:
+        if self.industry_history is None:
+            return self.ind_map
+        return self.industry_history.loc[date].to_dict()
 
 
 @dataclass
@@ -216,7 +226,10 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
     )
 
     ind_map: dict[str, str] = {}
+    history = None
     if "industry" in md.columns:
+        history = md.pivot(index="date", columns="symbol", values="industry").reindex_like(close_mat)
+        history = history.astype(object).fillna("UNKNOWN").apply(lambda col: col.map(canonical_industry_bucket))
         ind_map = (
             md.dropna(subset=["industry"])
             .sort_values(["symbol", "date"])
@@ -239,6 +252,7 @@ def prepare_market_panel(market_data: pd.DataFrame) -> PreparedMarketPanel:
         adv_mat=adv_mat,
         ind_map=ind_map,
         ew_benchmark=ew_benchmark,
+        industry_history=history,
     )
 
 
@@ -352,7 +366,7 @@ def _enforce_daily_risk_caps(
     *,
     max_single_stock_weight: float,
     max_industry_weight: float,
-    ind_map: dict[str, str],
+    ind_map: IndustryInput,
 ) -> pd.DataFrame:
     """Enforce single-stock and industry weight caps directly on daily target weights.
 
@@ -373,20 +387,10 @@ def _enforce_daily_risk_caps(
         np.minimum(arr, max_single_stock_weight, out=arr)
         changed = True
 
-    if max_industry_weight > 0.0 and max_industry_weight < 1.0 and has_known_industries(ind_map):
-        ind_to_cols: dict[str, list[int]] = {}
-        for j, sym in enumerate(w_mat.columns):
-            ind = canonical_industry_bucket(ind_map.get(str(sym)))
-            ind_to_cols.setdefault(ind, []).append(j)
-        for col_idx in ind_to_cols.values():
-            if len(col_idx) <= 1 and max_single_stock_weight <= max_industry_weight:
-                continue
-            ind_sum = arr[:, col_idx].sum(axis=1)
-            over = ind_sum > max_industry_weight + 1e-12
-            if np.any(over):
-                scale = max_industry_weight / ind_sum[over]
-                arr[np.ix_(over, col_idx)] *= scale[:, None]
-                changed = True
+    if 0.0 < max_industry_weight < 1.0:
+        clipped, _ = cap_industries(pd.DataFrame(arr, index=w_mat.index, columns=w_mat.columns), ind_map, max_industry_weight)
+        arr = clipped.to_numpy(dtype=float, copy=True)
+        changed = True
 
     # Strict long-only no-leverage guard: daily gross weight must never exceed 1.0
     row_sum = arr.sum(axis=1)
@@ -520,7 +524,7 @@ def run_strategy_replay(
             w_mat,
             max_single_stock_weight=float(cfg.max_single_stock_weight),
             max_industry_weight=float(cfg.max_industry_weight),
-            ind_map=panel.ind_map,
+            ind_map=panel.industry_input(),
         )
 
     # T-date signal executes on T+1 (entry_shift = 1), subject to A-share locks
@@ -629,7 +633,7 @@ def run_strategy_replay(
                 w_raw_mat,
                 max_single_stock_weight=float(cfg.max_single_stock_weight),
                 max_industry_weight=float(cfg.max_industry_weight),
-                ind_map=panel.ind_map,
+                ind_map=panel.industry_input(),
             )
             if cfg.enforce_risk_caps
             else w_raw_mat
@@ -647,7 +651,6 @@ def run_strategy_replay(
     else:
         sample_dates = rebal_dates
 
-    ind_map = panel.ind_map
     sizing_close_mat = panel.sizing_close_mat
 
     fill_50w_list: list[float] = []
@@ -657,6 +660,7 @@ def run_strategy_replay(
     total_orders_50w = 0
 
     for dt in sample_dates:
+        ind_map = panel.industries_at(dt)
         row_w = sizing_src.loc[dt]
         tw = {sym: float(val) for sym, val in row_w[row_w > 0.0].items()}
         if not tw:

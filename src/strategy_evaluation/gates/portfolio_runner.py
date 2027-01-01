@@ -414,7 +414,7 @@ def evaluate_portfolio(
             PortfolioSleeveInput(strategy_id=sid, preset=preset, weight=alloc, weights_df=w_df)
         )
 
-    ind_map: dict[str, str] | None = panel.ind_map or None
+    ind_map = panel.industry_input()
 
     netted = combine_sleeve_weights(sleeve_inputs, overlay=overlay, industries=ind_map)
     replay = run_strategy_replay(
